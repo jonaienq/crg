@@ -1,0 +1,89 @@
+#compdef crg
+
+_crg() {
+    local -a color_vals sort_vals
+    color_vals=('auto' 'always' 'ansi' 'never')
+    sort_vals=('none' 'path' 'modified' 'accessed' 'created')
+
+    _arguments -s -S \
+        '*'{-e,--regexp}'[Pattern to search for]:pattern:' \
+        '*'{-f,--file}'[Read patterns from file]:file:_files' \
+        '(-F --fixed-strings)'{-F,--fixed-strings}'[Treat pattern as literal string]' \
+        '(-i --ignore-case)'{-i,--ignore-case}'[Case-insensitive search]' \
+        '(-s --case-sensitive)'{-s,--case-sensitive}'[Case-sensitive search]' \
+        '(-S --smart-case)'{-S,--smart-case}'[Smart-case search]' \
+        '(-w --word-regexp)'{-w,--word-regexp}'[Match whole words only]' \
+        '(-x --line-regexp)'{-x,--line-regexp}'[Match whole lines only]' \
+        '(-v --invert-match)'{-v,--invert-match}'[Invert matching]' \
+        '(-U --multiline)'{-U,--multiline}'[Enable multiline matching]' \
+        '--multiline-dotall[Allow dot to match newline under -U]' \
+        '(-P --pcre2)'{-P,--pcre2}'[Enable PCRE2 syntax]' \
+        '--no-unicode[Disable Unicode mode]' \
+        '(-. --hidden)'{-.,--hidden}'[Search hidden files and directories]' \
+        '--no-ignore[Do not respect ignore files]' \
+        '--no-ignore-vcs[Do not respect .gitignore files]' \
+        '--no-ignore-dot[Do not respect .ignore files]' \
+        '--no-ignore-parent[Do not respect parent ignore files]' \
+        '--no-require-git[Respect .gitignore outside git repos]' \
+        '*--ignore-file[Add custom ignore file]:file:_files' \
+        '*'{-u,--unrestricted}'[Reduce filtering (-u/-uu/-uuu)]' \
+        '(-L --follow)'{-L,--follow}'[Follow symbolic links]' \
+        '(-d --max-depth)'{-d,--max-depth}'[Maximum search depth]:depth:' \
+        '--max-filesize[Skip files larger than SIZE]:size:' \
+        '--one-file-system[Do not cross filesystem boundaries]' \
+        '*'{-g,--glob}'[Include or exclude files matching glob]:glob:' \
+        '*--iglob[Case-insensitive glob filter]:glob:' \
+        '*'{-t,--type}'[Only search files matching type]:type:' \
+        '*'{-T,--type-not}'[Exclude files matching type]:type:' \
+        '*--type-add[Add glob for a file type]:spec:' \
+        '*--type-clear[Clear globs for a file type]:type:' \
+        '--type-list[Print all built-in file types]' \
+        '(-a --text)'{-a,--text}'[Search binary files as text]' \
+        '--binary[Search binary files and report notice on match]' \
+        '--mmap[Search using memory maps when possible]' \
+        '--no-mmap[Never use memory maps]' \
+        '(-j --threads)'{-j,--threads}'[Number of worker threads]:threads:' \
+        '(-n --line-number)'{-n,--line-number}'[Show line numbers]' \
+        '(-N --no-line-number)'{-N,--no-line-number}'[Suppress line numbers]' \
+        '(-H --with-filename)'{-H,--with-filename}'[Print file path prefix]' \
+        '(-I --no-filename)'{-I,--no-filename}'[Suppress file path prefix]' \
+        '--heading[Print matches grouped by file heading]' \
+        '--no-heading[Print path on each matching line]' \
+        '--column[Show 1-based column number]' \
+        '(-b --byte-offset)'{-b,--byte-offset}'[Show 0-based byte offset]' \
+        '(-c --count)'{-c,--count}'[Show count of matching lines per file]' \
+        '--count-matches[Show count of individual matches per file]' \
+        '--include-zero[Print 0 counts under -c]' \
+        '(-l --files-with-matches)'{-l,--files-with-matches}'[Print only paths with matches]' \
+        '--files-without-match[Print only paths without matches]' \
+        '--files[Print each file that would be searched]' \
+        '(-o --only-matching)'{-o,--only-matching}'[Print only matched parts of a line]' \
+        '(-r --replace)'{-r,--replace}'[Replace matches with text]:text:' \
+        '(-A --after-context)'{-A,--after-context}'[Show NUM lines after match]:num:' \
+        '(-B --before-context)'{-B,--before-context}'[Show NUM lines before match]:num:' \
+        '(-C --context)'{-C,--context}'[Show NUM lines before and after match]:num:' \
+        '(-M --max-columns)'{-M,--max-columns}'[Omit lines longer than NUM bytes]:num:' \
+        '--max-columns-preview[Print preview for lines exceeding --max-columns]' \
+        '(-m --max-count)'{-m,--max-count}'[Limit matching lines per file]:num:' \
+        '(-q --quiet)'{-q,--quiet}'[Suppress output]' \
+        '(-p --pretty)'{-p,--pretty}'[Shorthand for --color always --heading -n]' \
+        '(-0 --null)'{-0,--null}'[Print NUL byte after file paths]' \
+        '--null-data[Use NUL as line terminator]' \
+        '--crlf[Treat CRLF as line terminator]' \
+        '--vimgrep[Show results in vimgrep format]' \
+        '--json[Show results in JSON Lines format]' \
+        '--stats[Print search statistics]' \
+        '--passthru[Print both matching and non-matching lines]' \
+        '--trim[Trim leading whitespace from output lines]' \
+        '--sort[Sort results ascending]:mode:($sort_vals)' \
+        '--sortr[Sort results descending]:mode:($sort_vals)' \
+        '--path-separator[Path separator for output]:sep:' \
+        '--color[Colorize output]:when:($color_vals)' \
+        '--no-messages[Suppress error messages]' \
+        '(-h --help)'{-h,--help}'[Print help]' \
+        '(-V --version)'{-V,--version}'[Print version]' \
+        '1:pattern:' \
+        '*:path:_files'
+}
+
+_crg "$@"

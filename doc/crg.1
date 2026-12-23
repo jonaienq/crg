@@ -1,0 +1,105 @@
+.TH CRG 1 "2026-12-23" "crg 0.1.0" "User Commands"
+.SH NAME
+crg \- high-speed parallel C23 ripgrep-compatible content searcher
+.SH SYNOPSIS
+.B crg
+[\fIOPTIONS\fR] \fIPATTERN\fR [\fIPATH\fR...]
+.br
+.B crg
+[\fIOPTIONS\fR] \fB\-e\fR \fIPATTERN\fR ... [\fIPATH\fR...]
+.br
+.B crg
+[\fIOPTIONS\fR] \fB\-\-files\fR [\fIPATH\fR...]
+.SH DESCRIPTION
+.B crg
+is a fast, parallel, \fBripgrep\fR\- and \fBbgrep\fR\-compatible recursive line-oriented
+search tool written in modern C23.
+It combines OS-native bulk directory traversal, zero-\fBfstat\fR small-file I/O,
+multi-arch SIMD prefiltering (rare-byte pair filtering, packed Teddy multi-literal
+matching, and SIMD newline counting), and lazily loaded PCRE2 JIT regex execution.
+.SH OPTIONS
+.TP
+.BR \-e ", " \-\-regexp " " \fIPATTERN\fR
+Search for \fIPATTERN\fR (may be repeated).
+.TP
+.BR \-f ", " \-\-file " " \fIFILE\fR
+Read patterns from \fIFILE\fR, one per line (\fB\-\fR for stdin).
+.TP
+.BR \-F ", " \-\-fixed\-strings
+Treat patterns as literal strings.
+.TP
+.BR \-i ", " \-\-ignore\-case
+Perform case-insensitive matching.
+.TP
+.BR \-s ", " \-\-case\-sensitive
+Perform case-sensitive matching (default).
+.TP
+.BR \-S ", " \-\-smart\-case
+Case-insensitive if pattern contains no uppercase letters.
+.TP
+.BR \-w ", " \-\-word\-regexp
+Only match whole words.
+.TP
+.BR \-x ", " \-\-line\-regexp
+Only match whole lines.
+.TP
+.BR \-v ", " \-\-invert\-match
+Select non-matching lines.
+.TP
+.BR \-U ", " \-\-multiline
+Enable matching across multiple lines.
+.TP
+.BR \-P ", " \-\-pcre2
+Enable full PCRE2 syntax (lookarounds, backreferences).
+.TP
+.BR \-. ", " \-\-hidden
+Include hidden files and directories.
+.TP
+.BR \-u ", " \-\-unrestricted
+Reduce filtering: \fB\-u\fR disables ignore files, \fB\-uu\fR also searches hidden files,
+\fB\-uuu\fR also searches binary files.
+.TP
+.BR \-g ", " \-\-glob " " \fIGLOB\fR
+Include or exclude files matching \fIGLOB\fR (prefix with \fB!\fR to exclude).
+.TP
+.BR \-t ", " \-\-type " " \fITYPE\fR ", " \-T ", " \-\-type\-not " " \fITYPE\fR
+Include or exclude files matching built-in or user-defined file type \fITYPE\fR.
+.TP
+.BR \-n ", " \-\-line\-number ", " \-N ", " \-\-no\-line\-number
+Show or suppress 1-based line numbers.
+.TP
+.BR \-c ", " \-\-count ", " \-\-count\-matches
+Print per-file counts of matching lines or individual matches.
+.TP
+.BR \-l ", " \-\-files\-with\-matches ", " \-\-files\-without\-match ", " \-\-files
+List paths with matches, without matches, or all searchable files.
+.TP
+.BR \-o ", " \-\-only\-matching
+Print only the matched parts of each line.
+.TP
+.BR \-r ", " \-\-replace " " \fITEXT\fR
+Replace matches with \fITEXT\fR (supports \fB$0\fR, \fB$1\fR, \fB$name\fR, \fB${name}\fR, \fB$$\fR).
+.TP
+.BR \-A ", " \-B ", " \-C " " \fINUM\fR
+Show \fINUM\fR lines of trailing, leading, or surrounding context.
+.TP
+.BR \-m ", " \-\-max\-count " " \fINUM\fR
+Limit matching lines per file.
+.TP
+.BR \-\-vimgrep ", " \-\-json ", " \-\-stats
+Emit vimgrep lines, ripgrep-compatible JSON Lines, or summary search statistics.
+.TP
+.BR \-q ", " \-\-quiet
+Suppress normal output and exit immediately on first match.
+.TP
+.BR \-j ", " \-\-threads " " \fINUM\fR
+Set number of worker threads.
+.SH EXIT STATUS
+.B 0
+if one or more matches were found,
+.B 1
+if no matches were found,
+.B 2
+on error.
+.SH LICENSE
+MIT License.

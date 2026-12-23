@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            cc: clang
+            preset: release
+            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build lld libpcre2-dev
+            extra_cmake_args: -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
+          - os: ubuntu-latest
+            cc: gcc
+            preset: portable-release
+            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            extra_cmake_args: ""
+          - os: ubuntu-latest
+            cc: clang
+            preset: asan
+            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            extra_cmake_args: ""
+          - os: ubuntu-latest
+            cc: clang
+            preset: tsan
+            install_cmd: sudo apt-get update && sudo apt-get install -y ninja-build libpcre2-dev
+            extra_cmake_args: ""
+          - os: macos-latest
+            cc: clang
+            preset: release
+            install_cmd: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja pcre2
+            extra_cmake_args: ""
+          - os: macos-latest
+            cc: clang
+            preset: asan
+            install_cmd: HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install ninja pcre2
+            extra_cmake_args: ""
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: ${{ matrix.install_cmd }}
+
+      - name: Configure
+        env:
+          CC: ${{ matrix.cc }}
+        run: cmake --preset ${{ matrix.preset }} -DCMAKE_C_COMPILER=${{ matrix.cc }} ${{ matrix.extra_cmake_args }}
+
+      - name: Build
+        run: cmake --build --preset ${{ matrix.preset }}
+
+      - name: Test
+        run: ctest --test-dir build/${{ matrix.preset }} --output-on-failure
+
+  alpine-musl-static:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies
+        run: apk add --no-cache gcc musl-dev linux-headers cmake ninja pcre2-dev pcre2-static python3 git
+
+      - name: Configure (static portable musl)
+        run: >
+          cmake -B build/static -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=gcc
+          -DCRG_NATIVE_ARCH=OFF -DCRG_STATIC=ON -DCRG_ENABLE_LTO=ON
+
+      - name: Build
+        run: cmake --build build/static
+
+      - name: Test
+        run: ctest --test-dir build/static --output-on-failure

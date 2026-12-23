@@ -1,0 +1,37 @@
+class Crg < Formula
+  desc "High-speed parallel C23 ripgrep-compatible content searcher"
+  homepage "https://github.com/jonaienq/crg"
+  version "__VERSION__"
+  license "MIT"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/jonaienq/crg/releases/download/v#{version}/crg-v#{version}-aarch64-apple-darwin.tar.gz"
+      sha256 "__SHA256_DARWIN_ARM64__"
+    end
+  end
+
+  on_linux do
+    on_intel do
+      url "https://github.com/jonaienq/crg/releases/download/v#{version}/crg-v#{version}-x86_64-unknown-linux-musl.tar.gz"
+      sha256 "__SHA256_LINUX_AMD64__"
+    end
+    on_arm do
+      url "https://github.com/jonaienq/crg/releases/download/v#{version}/crg-v#{version}-aarch64-unknown-linux-musl.tar.gz"
+      sha256 "__SHA256_LINUX_ARM64__"
+    end
+  end
+
+  def install
+    bin.install "crg"
+    man1.install "doc/crg.1"
+    bash_completion.install "completions/crg.bash" => "crg"
+    zsh_completion.install "completions/_crg"
+    fish_completion.install "completions/crg.fish"
+  end
+
+  test do
+    (testpath/"foo.txt").write("hello world\n")
+    assert_match "hello world", shell_output("#{bin}/crg hello #{testpath}/foo.txt")
+  end
+end
