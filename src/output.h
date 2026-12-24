@@ -55,6 +55,9 @@ void crg_output_destroy(crg_output_t *out);
 // Atomically flush a completed per-file output block to stdout (handles blank line between headings).
 void crg_output_flush_file(crg_output_t *out, const char *data, size_t len, bool is_heading_block);
 
+// Flush a non-empty crg_buf_t to stdout and reset its length to 0.
+void crg_output_flush_buf(crg_output_t *out, crg_buf_t *b, bool is_heading_block);
+
 // Formatting helpers into a per-worker crg_buf_t
 void crg_fmt_file_heading(crg_buf_t *b, const crg_config_t *cfg, const char *path, size_t path_len);
 void crg_fmt_match_line(crg_buf_t *b, const crg_config_t *cfg, const char *path, size_t path_len,

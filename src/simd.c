@@ -115,6 +115,173 @@ void crg_lit_finder_init(crg_lit_finder_t *f, const char *needle, size_t len, bo
     f->rare_b1 = b1_val;
 }
 
+/* ============================================================================
+ * 2-Byte Character-Class + Literal Transition Prefilter Helpers
+ * ============================================================================ */
+static void class_lit_fill_lut(crg_class_lit_t *cl) {
+    memset(cl->lo_lut, 0, sizeof(cl->lo_lut));
+    memset(cl->hi_lut, 0, sizeof(cl->hi_lut));
+    for (unsigned h = 0; h < 8; ++h) {
+        cl->hi_lut[h] = (uint8_t)(1u << h);
+    }
+    for (unsigned c = 0; c < 128; ++c) {
+        bool match = false;
+        switch (cl->cc) {
+        case CRG_CC_DIGIT:
+            match = (c >= '0' && c <= '9');
+            break;
+        case CRG_CC_SPACE:
+            match = (c == ' ' || (c >= 0x09u && c <= 0x0Du));
+            break;
+        case CRG_CC_WORD:
+            match = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                     (c >= '0' && c <= '9') || c == '_');
+            break;
+        case CRG_CC_ALPHA:
+            match = ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'));
+            break;
+        case CRG_CC_UPPER:
+            match = (c >= 'A' && c <= 'Z');
+            break;
+        case CRG_CC_LOWER:
+            match = (c >= 'a' && c <= 'z');
+            break;
+        case CRG_CC_RANGE:
+            match = (c >= cl->range_lo && c <= cl->range_hi);
+            break;
+        case CRG_CC_LUT:
+            break;
+        }
+        if (match) {
+            cl->lo_lut[c & 0x0Fu] |= (uint8_t)(1u << (c >> 4));
+        }
+    }
+}
+
+void crg_class_lit_init(crg_class_lit_t *cl, crg_char_class_t cc, uint8_t lit, bool lit_is_second,
+                        bool ci, bool allow_non_ascii) {
+    memset(cl, 0, sizeof(*cl));
+    cl->cc = cc;
+    cl->lit = ci ? crg_ascii_tolower(lit) : lit;
+    cl->lit_is_second = lit_is_second;
+    cl->case_insensitive = ci;
+    cl->allow_non_ascii = allow_non_ascii;
+    switch (cc) {
+    case CRG_CC_DIGIT:
+        cl->range_lo = '0';
+        cl->range_hi = '9';
+        break;
+    case CRG_CC_UPPER:
+        cl->range_lo = 'A';
+        cl->range_hi = 'Z';
+        break;
+    case CRG_CC_LOWER:
+        cl->range_lo = 'a';
+        cl->range_hi = 'z';
+        break;
+    default:
+        break;
+    }
+    class_lit_fill_lut(cl);
+}
+
+void crg_class_lit_init_range(crg_class_lit_t *cl, uint8_t lo, uint8_t hi, uint8_t lit,
+                              bool lit_is_second, bool ci, bool allow_non_ascii) {
+    memset(cl, 0, sizeof(*cl));
+    cl->cc = CRG_CC_RANGE;
+    cl->lit = ci ? crg_ascii_tolower(lit) : lit;
+    cl->range_lo = lo;
+    cl->range_hi = (hi >= lo) ? hi : lo;
+    cl->lit_is_second = lit_is_second;
+    cl->case_insensitive = ci;
+    cl->allow_non_ascii = allow_non_ascii;
+    class_lit_fill_lut(cl);
+}
+
+void crg_class_lit_init_ascii_set(crg_class_lit_t *cl, const uint8_t ascii_bitmap[16], uint8_t lit,
+                                  bool lit_is_second, bool ci, bool allow_non_ascii) {
+    memset(cl, 0, sizeof(*cl));
+    cl->cc = CRG_CC_LUT;
+    cl->lit = ci ? crg_ascii_tolower(lit) : lit;
+    cl->lit_is_second = lit_is_second;
+    cl->case_insensitive = ci;
+    cl->allow_non_ascii = allow_non_ascii;
+    for (unsigned h = 0; h < 8; ++h) {
+        cl->hi_lut[h] = (uint8_t)(1u << h);
+    }
+    for (unsigned c = 0; c < 128; ++c) {
+        if ((ascii_bitmap[c >> 3] & (uint8_t)(1u << (c & 7u))) != 0) {
+            cl->lo_lut[c & 0x0Fu] |= (uint8_t)(1u << (c >> 4));
+        }
+    }
+}
+
+[[maybe_unused]] static inline bool class_lit_match_byte_scalar(const crg_class_lit_t *cl,
+                                                                uint8_t c) {
+    if (c >= 0x80u) {
+        return cl->allow_non_ascii;
+    }
+    switch (cl->cc) {
+    case CRG_CC_DIGIT:
+        return (uint8_t)(c - (uint8_t)'0') <= 9u;
+    case CRG_CC_SPACE:
+        return c == (uint8_t)' ' || (uint8_t)(c - 0x09u) <= 4u;
+    case CRG_CC_WORD:
+        return (uint8_t)((c | 0x20u) - (uint8_t)'a') <= 25u ||
+               (uint8_t)(c - (uint8_t)'0') <= 9u || c == (uint8_t)'_';
+    case CRG_CC_ALPHA:
+        return (uint8_t)((c | 0x20u) - (uint8_t)'a') <= 25u;
+    case CRG_CC_UPPER:
+        return (uint8_t)(c - (uint8_t)'A') <= 25u;
+    case CRG_CC_LOWER:
+        return (uint8_t)(c - (uint8_t)'a') <= 25u;
+    case CRG_CC_RANGE:
+        return (uint8_t)(c - cl->range_lo) <= (uint8_t)(cl->range_hi - cl->range_lo);
+    case CRG_CC_LUT:
+        return (cl->lo_lut[c & 0x0Fu] & cl->hi_lut[c >> 4]) != 0;
+    }
+    return false;
+}
+
+[[maybe_unused]] static inline const char *class_lit_scan_tail(const crg_class_lit_t *cl,
+                                                               const char *haystack, size_t start,
+                                                               size_t limit) {
+    const unsigned char *p = (const unsigned char *)haystack;
+    const size_t lit_off = cl->lit_is_second ? 1u : 0u;
+    const size_t cc_off = cl->lit_is_second ? 0u : 1u;
+    const uint8_t lit = cl->lit;
+    const uint8_t ci_mask = (cl->case_insensitive && lit >= 'a' && lit <= 'z') ? 0x20u : 0x00u;
+
+    for (size_t i = start; i < limit; ++i) {
+        if ((uint8_t)(p[i + lit_off] | ci_mask) == lit &&
+            class_lit_match_byte_scalar(cl, p[i + cc_off])) {
+            return haystack + i;
+        }
+    }
+    return nullptr;
+}
+
+[[maybe_unused]] static const char *memchr_set_scalar(const char *hay, const uint8_t *set,
+                                                      size_t set_len, size_t len) {
+    if (len == 0 || set_len == 0) {
+        return nullptr;
+    }
+    uint8_t tab[256] = {0};
+    for (size_t k = 0; k < set_len; ++k) {
+        tab[set[k]] = 1u;
+    }
+    const unsigned char *p = (const unsigned char *)hay;
+    for (size_t i = 0; i < len; ++i) {
+        if (tab[p[i]] != 0) {
+            return hay + i;
+        }
+    }
+    return nullptr;
+}
+
+/* ============================================================================
+ * Slim (8-bucket) & Fat (16-bucket) Teddy Multi-Literal Prefilter
+ * ============================================================================ */
 bool crg_teddy_init(crg_teddy_t *t, const char *const *pats, const size_t *lens, size_t count,
                     bool ci) {
     if (t == nullptr || pats == nullptr || lens == nullptr || count == 0 ||
@@ -133,14 +300,25 @@ bool crg_teddy_init(crg_teddy_t *t, const char *const *pats, const size_t *lens,
         }
     }
 
-    t->fp_len = (min_len >= 2) ? 2u : 1u;
+    // 3-byte fingerprint when min_len >= 3 and count >= 4 (cuts false positives ~10-50x);
+    // 2-byte fingerprint when min_len >= 2; 1-byte otherwise.
+    if (min_len >= 3 && count >= 4) {
+        t->fp_len = 3u;
+    } else if (min_len >= 2) {
+        t->fp_len = 2u;
+    } else {
+        t->fp_len = 1u;
+    }
+    t->fat = (count > 8);
     t->case_insensitive = ci;
     t->min_len = min_len;
     t->count = count;
 
+    const size_t num_buckets = t->fat ? 16u : 8u;
     for (size_t i = 0; i < count; ++i) {
-        uint8_t bucket = (uint8_t)(i % CRG_TEDDY_BUCKETS);
-        uint8_t bit = (uint8_t)(1u << bucket);
+        uint8_t bucket = (uint8_t)(i % num_buckets);
+        uint8_t half_off = (bucket >= 8u) ? 16u : 0u;
+        uint8_t bit = (uint8_t)(1u << (bucket & 7u));
         t->pats[i] = pats[i];
         t->pat_lens[i] = lens[i];
         t->bucket_ids[bucket][t->bucket_counts[bucket]++] = (uint8_t)i;
@@ -150,12 +328,12 @@ bool crg_teddy_init(crg_teddy_t *t, const char *const *pats, const size_t *lens,
             if (ci) {
                 c = crg_ascii_tolower(c);
             }
-            t->lo_masks[pos][c & 0x0Fu] |= bit;
-            t->hi_masks[pos][c >> 4] |= bit;
+            t->lo_masks[pos][half_off + (c & 0x0Fu)] |= bit;
+            t->hi_masks[pos][half_off + (c >> 4)] |= bit;
             if (ci && c >= 'a' && c <= 'z') {
                 uint8_t cu = (uint8_t)(c - 32u);
-                t->lo_masks[pos][cu & 0x0Fu] |= bit;
-                t->hi_masks[pos][cu >> 4] |= bit;
+                t->lo_masks[pos][half_off + (cu & 0x0Fu)] |= bit;
+                t->hi_masks[pos][half_off + (cu >> 4)] |= bit;
             }
         }
     }
@@ -164,9 +342,9 @@ bool crg_teddy_init(crg_teddy_t *t, const char *const *pats, const size_t *lens,
 }
 
 // Shared scalar Teddy verification at a single candidate position `pos`.
-// Checks all buckets set in `bm`; returns longest match at `pos` (deterministic).
+// Checks all buckets set in 16-bit `bm`; returns longest match at `pos` (deterministic).
 static inline bool teddy_verify_at_scalar_eq(const crg_teddy_t *t, const char *haystack, size_t len,
-                                             size_t pos, uint8_t bm, size_t *out_start,
+                                             size_t pos, uint16_t bm, size_t *out_start,
                                              size_t *out_end) {
     const size_t rem = len - pos;
     bool found = false;
@@ -203,32 +381,41 @@ static inline bool teddy_verify_at_scalar_eq(const crg_teddy_t *t, const char *h
     return false;
 }
 
+// Compute full 16-bit candidate bucket mask at position `pos` (for scalar tail & SVE2 verify)
+static inline uint16_t teddy_mask_at_scalar(const crg_teddy_t *t, const unsigned char *p,
+                                            size_t pos) {
+    uint8_t c0 = p[pos];
+    uint8_t lo = t->lo_masks[0][c0 & 0x0Fu] & t->hi_masks[0][c0 >> 4];
+    uint8_t hi = t->fat ? (uint8_t)(t->lo_masks[0][16u + (c0 & 0x0Fu)] &
+                                    t->hi_masks[0][16u + (c0 >> 4)])
+                        : 0u;
+    if (t->fp_len >= 2u) {
+        uint8_t c1 = p[pos + 1];
+        lo &= t->lo_masks[1][c1 & 0x0Fu] & t->hi_masks[1][c1 >> 4];
+        if (t->fat) {
+            hi &= t->lo_masks[1][16u + (c1 & 0x0Fu)] & t->hi_masks[1][16u + (c1 >> 4)];
+        }
+        if (t->fp_len == 3u) {
+            uint8_t c2 = p[pos + 2];
+            lo &= t->lo_masks[2][c2 & 0x0Fu] & t->hi_masks[2][c2 >> 4];
+            if (t->fat) {
+                hi &= t->lo_masks[2][16u + (c2 & 0x0Fu)] & t->hi_masks[2][16u + (c2 >> 4)];
+            }
+        }
+    }
+    return (uint16_t)((unsigned)lo | ((unsigned)hi << 8));
+}
+
 // Scalar Teddy scan for tail positions [start_pos .. limit)
 [[maybe_unused]] static inline bool teddy_scan_tail(const crg_teddy_t *t, const char *haystack,
                                                     size_t len, size_t start_pos, size_t limit,
                                                     size_t *out_start, size_t *out_end) {
     const unsigned char *p = (const unsigned char *)haystack;
-    if (t->fp_len == 2) {
-        for (size_t pos = start_pos; pos < limit; ++pos) {
-            uint8_t c0 = p[pos];
-            uint8_t c1 = p[pos + 1];
-            uint8_t m0 = t->lo_masks[0][c0 & 0x0Fu] & t->hi_masks[0][c0 >> 4];
-            uint8_t m1 = t->lo_masks[1][c1 & 0x0Fu] & t->hi_masks[1][c1 >> 4];
-            uint8_t bm = m0 & m1;
-            if (CRG_UNLIKELY(bm != 0)) {
-                if (teddy_verify_at_scalar_eq(t, haystack, len, pos, bm, out_start, out_end)) {
-                    return true;
-                }
-            }
-        }
-    } else {
-        for (size_t pos = start_pos; pos < limit; ++pos) {
-            uint8_t c0 = p[pos];
-            uint8_t bm = t->lo_masks[0][c0 & 0x0Fu] & t->hi_masks[0][c0 >> 4];
-            if (CRG_UNLIKELY(bm != 0)) {
-                if (teddy_verify_at_scalar_eq(t, haystack, len, pos, bm, out_start, out_end)) {
-                    return true;
-                }
+    for (size_t pos = start_pos; pos < limit; ++pos) {
+        uint16_t bm = teddy_mask_at_scalar(t, p, pos);
+        if (CRG_UNLIKELY(bm != 0)) {
+            if (teddy_verify_at_scalar_eq(t, haystack, len, pos, bm, out_start, out_end)) {
+                return true;
             }
         }
     }
@@ -692,6 +879,139 @@ static CRG_TARGET_AVX512 const char *simd_find_lit_avx512(const crg_lit_finder_t
     return nullptr;
 }
 
+static CRG_TARGET_AVX512 const char *simd_memchr_set_avx512(const char *hay, const uint8_t *set,
+                                                            size_t set_len, size_t len) {
+    if (len == 0 || set_len == 0) {
+        return nullptr;
+    }
+    if (set_len == 1) {
+        return simd_memchr_avx512(hay, set[0], len);
+    }
+    if (set_len == 2) {
+        return simd_memchr2_avx512(hay, set[0], set[1], len);
+    }
+    bool all_ascii = true;
+    for (size_t k = 0; k < set_len; ++k) {
+        if (set[k] >= 0x80u) {
+            all_ascii = false;
+            break;
+        }
+    }
+    const unsigned char *p = (const unsigned char *)hay;
+    size_t i = 0;
+    if (all_ascii) {
+        alignas(16) uint8_t lo_tab[16] = {0};
+        alignas(16) uint8_t hi_tab[16] = {0};
+        for (unsigned h = 0; h < 8; ++h) {
+            hi_tab[h] = (uint8_t)(1u << h);
+        }
+        for (size_t k = 0; k < set_len; ++k) {
+            lo_tab[set[k] & 0x0Fu] |= (uint8_t)(1u << (set[k] >> 4));
+        }
+        if (len >= 64) {
+            __m512i vlo = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)(const void *)lo_tab));
+            __m512i vhi = _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)(const void *)hi_tab));
+            __m512i nib = _mm512_set1_epi8(0x0F);
+            for (; i + 64 <= len; i += 64) {
+                __m512i v = _mm512_loadu_si512((const void *)(p + i));
+                __m512i rlo = _mm512_shuffle_epi8(vlo, _mm512_and_si512(v, nib));
+                __m512i rhi = _mm512_shuffle_epi8(vhi, _mm512_and_si512(_mm512_srli_epi16(v, 4), nib));
+                uint64_t mask = (uint64_t)_mm512_test_epi8_mask(rlo, rhi);
+                if (mask != 0) {
+                    return (const char *)(p + i + (size_t)__builtin_ctzll((unsigned long long)mask));
+                }
+            }
+        }
+        for (; i < len; ++i) {
+            if ((lo_tab[p[i] & 0x0Fu] & hi_tab[p[i] >> 4]) != 0) {
+                return (const char *)(p + i);
+            }
+        }
+        return nullptr;
+    }
+    return memchr_set_scalar(hay, set, set_len, len);
+}
+
+static inline CRG_TARGET_AVX512 __mmask64 avx512_class_mask(const crg_class_lit_t *cl, __m512i vc,
+                                                            __m512i lo_lut, __m512i hi_lut,
+                                                            __m512i nib) {
+    __mmask64 m = 0;
+    switch (cl->cc) {
+    case CRG_CC_DIGIT:
+    case CRG_CC_UPPER:
+    case CRG_CC_LOWER:
+    case CRG_CC_RANGE: {
+        __m512i vlo = _mm512_set1_epi8((char)cl->range_lo);
+        __m512i vspan = _mm512_set1_epi8((char)(uint8_t)(cl->range_hi - cl->range_lo));
+        m = _mm512_cmple_epu8_mask(_mm512_sub_epi8(vc, vlo), vspan);
+        break;
+    }
+    case CRG_CC_ALPHA: {
+        __m512i vlow = _mm512_or_si512(vc, _mm512_set1_epi8(0x20));
+        m = _mm512_cmple_epu8_mask(_mm512_sub_epi8(vlow, _mm512_set1_epi8('a')),
+                                   _mm512_set1_epi8(25));
+        break;
+    }
+    case CRG_CC_SPACE: {
+        __mmask64 m_ctrl = _mm512_cmple_epu8_mask(_mm512_sub_epi8(vc, _mm512_set1_epi8(0x09)),
+                                                  _mm512_set1_epi8(4));
+        __mmask64 m_sp = _mm512_cmpeq_epi8_mask(vc, _mm512_set1_epi8(' '));
+        m = (__mmask64)(m_ctrl | m_sp);
+        break;
+    }
+    case CRG_CC_WORD:
+    case CRG_CC_LUT: {
+        __m512i rlo = _mm512_shuffle_epi8(lo_lut, _mm512_and_si512(vc, nib));
+        __m512i rhi = _mm512_shuffle_epi8(hi_lut, _mm512_and_si512(_mm512_srli_epi16(vc, 4), nib));
+        m = _mm512_test_epi8_mask(rlo, rhi);
+        break;
+    }
+    }
+    if (cl->allow_non_ascii) {
+        m = (__mmask64)(m | _mm512_cmpge_epu8_mask(vc, _mm512_set1_epi8((char)0x80u)));
+    }
+    return m;
+}
+
+static CRG_TARGET_AVX512 const char *simd_find_class_lit_avx512(const crg_class_lit_t *cl,
+                                                                const char *hay, size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    const size_t limit = len - 1;
+    const size_t lit_off = cl->lit_is_second ? 1u : 0u;
+    const size_t cc_off = cl->lit_is_second ? 0u : 1u;
+    const uint8_t lit = cl->lit;
+    const uint8_t ci_mask = (cl->case_insensitive && lit >= 'a' && lit <= 'z') ? 0x20u : 0x00u;
+    size_t i = 0;
+
+    if (limit >= 64) {
+        __m512i vlit = _mm512_set1_epi8((char)lit);
+        __m512i vci = _mm512_set1_epi8((char)ci_mask);
+        __m512i lo_lut =
+            _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)(const void *)cl->lo_lut));
+        __m512i hi_lut =
+            _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)(const void *)cl->hi_lut));
+        __m512i nib = _mm512_set1_epi8(0x0F);
+
+        for (; i + 64 <= limit; i += 64) {
+            __m512i vl = _mm512_loadu_si512((const void *)(hay + i + lit_off));
+            if (ci_mask != 0) {
+                vl = _mm512_or_si512(vl, vci);
+            }
+            __mmask64 lm = _mm512_cmpeq_epi8_mask(vl, vlit);
+            __m512i vc = _mm512_loadu_si512((const void *)(hay + i + cc_off));
+            __mmask64 cm = avx512_class_mask(cl, vc, lo_lut, hi_lut, nib);
+            uint64_t mask = (uint64_t)(lm & cm);
+            if (CRG_UNLIKELY(mask != 0)) {
+                return hay + i + (size_t)__builtin_ctzll((unsigned long long)mask);
+            }
+        }
+    }
+
+    return class_lit_scan_tail(cl, hay, i, limit);
+}
+
 static CRG_TARGET_AVX512 bool simd_teddy_find_avx512(const crg_teddy_t *t, const char *haystack,
                                                      size_t len, size_t *out_start,
                                                      size_t *out_end) {
@@ -701,19 +1021,143 @@ static CRG_TARGET_AVX512 bool simd_teddy_find_avx512(const crg_teddy_t *t, const
     const size_t limit = len - t->min_len + 1;
     const unsigned char *p = (const unsigned char *)haystack;
     size_t i = 0;
+    __m512i nib = _mm512_set1_epi8(0x0F);
 
+    if (t->fat) {
+        // 16-bucket Fat Teddy: 32 haystack bytes x 16 buckets simultaneously in 512-bit vpshufb
+        if (limit >= 32) {
+            __m512i lo0 = _mm512_broadcast_i64x4(
+                _mm256_load_si256((const __m256i *)(const void *)t->lo_masks[0]));
+            __m512i hi0 = _mm512_broadcast_i64x4(
+                _mm256_load_si256((const __m256i *)(const void *)t->hi_masks[0]));
+            __m512i lo1 = (t->fp_len >= 2u)
+                              ? _mm512_broadcast_i64x4(
+                                    _mm256_load_si256((const __m256i *)(const void *)t->lo_masks[1]))
+                              : lo0;
+            __m512i hi1 = (t->fp_len >= 2u)
+                              ? _mm512_broadcast_i64x4(
+                                    _mm256_load_si256((const __m256i *)(const void *)t->hi_masks[1]))
+                              : hi0;
+            __m512i lo2 = (t->fp_len == 3u)
+                              ? _mm512_broadcast_i64x4(
+                                    _mm256_load_si256((const __m256i *)(const void *)t->lo_masks[2]))
+                              : lo0;
+            __m512i hi2 = (t->fp_len == 3u)
+                              ? _mm512_broadcast_i64x4(
+                                    _mm256_load_si256((const __m256i *)(const void *)t->hi_masks[2]))
+                              : hi0;
+
+            for (; i + 32 <= limit; i += 32) {
+                __m256i h0_a =
+                    _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(const void *)(p + i)));
+                __m256i h0_b = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128((const __m128i *)(const void *)(p + i + 16)));
+                __m512i v0 = _mm512_inserti64x4(_mm512_castsi256_si512(h0_a), h0_b, 1);
+                __m512i cand = _mm512_and_si512(
+                    _mm512_shuffle_epi8(lo0, _mm512_and_si512(v0, nib)),
+                    _mm512_shuffle_epi8(hi0, _mm512_and_si512(_mm512_srli_epi16(v0, 4), nib)));
+
+                if (t->fp_len >= 2u) {
+                    __m256i h1_a = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128((const __m128i *)(const void *)(p + i + 1)));
+                    __m256i h1_b = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128((const __m128i *)(const void *)(p + i + 17)));
+                    __m512i v1 = _mm512_inserti64x4(_mm512_castsi256_si512(h1_a), h1_b, 1);
+                    __m512i r1 = _mm512_and_si512(
+                        _mm512_shuffle_epi8(lo1, _mm512_and_si512(v1, nib)),
+                        _mm512_shuffle_epi8(hi1, _mm512_and_si512(_mm512_srli_epi16(v1, 4), nib)));
+                    cand = _mm512_and_si512(cand, r1);
+                    if (t->fp_len == 3u) {
+                        __m256i h2_a = _mm256_broadcastsi128_si256(
+                            _mm_loadu_si128((const __m128i *)(const void *)(p + i + 2)));
+                        __m256i h2_b = _mm256_broadcastsi128_si256(
+                            _mm_loadu_si128((const __m128i *)(const void *)(p + i + 18)));
+                        __m512i v2 = _mm512_inserti64x4(_mm512_castsi256_si512(h2_a), h2_b, 1);
+                        __m512i r2 = _mm512_and_si512(
+                            _mm512_shuffle_epi8(lo2, _mm512_and_si512(v2, nib)),
+                            _mm512_shuffle_epi8(hi2,
+                                                _mm512_and_si512(_mm512_srli_epi16(v2, 4), nib)));
+                        cand = _mm512_and_si512(cand, r2);
+                    }
+                }
+
+                uint64_t nz64 = (uint64_t)_mm512_test_epi8_mask(cand, cand);
+                if (CRG_UNLIKELY(nz64 != 0)) {
+                    alignas(64) uint8_t lm[64];
+                    _mm512_store_si512((void *)lm, cand);
+                    uint32_t nz_lo = (uint32_t)((nz64 | (nz64 >> 16)) & 0xFFFFULL);
+                    uint32_t nz_hi = (uint32_t)(((nz64 >> 32) | (nz64 >> 48)) & 0xFFFFULL);
+                    uint32_t nz32 = nz_lo | (nz_hi << 16);
+                    while (nz32 != 0) {
+                        unsigned bit = (unsigned)__builtin_ctz(nz32);
+                        nz32 &= nz32 - 1u;
+                        uint16_t bm =
+                            (bit < 16u)
+                                ? (uint16_t)((unsigned)lm[bit] | ((unsigned)lm[bit + 16u] << 8))
+                                : (uint16_t)((unsigned)lm[bit + 16u] |
+                                             ((unsigned)lm[bit + 32u] << 8));
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit, bm,
+                                                      out_start, out_end)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return teddy_scan_tail(t, haystack, len, i, limit, out_start, out_end);
+    }
+
+    // 8-bucket Slim Teddy: 64 haystack bytes per iteration
     if (limit >= 64) {
-        __m128i lo0_128 = _mm_loadu_si128((const __m128i *)(const void *)t->lo_masks[0]);
-        __m128i hi0_128 = _mm_loadu_si128((const __m128i *)(const void *)t->hi_masks[0]);
-        __m512i lo0 = _mm512_broadcast_i32x4(lo0_128);
-        __m512i hi0 = _mm512_broadcast_i32x4(hi0_128);
-        __m512i nib = _mm512_set1_epi8(0x0F);
+        __m512i lo0 =
+            _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)(const void *)t->lo_masks[0]));
+        __m512i hi0 =
+            _mm512_broadcast_i32x4(_mm_load_si128((const __m128i *)(const void *)t->hi_masks[0]));
 
-        if (t->fp_len == 2) {
-            __m128i lo1_128 = _mm_loadu_si128((const __m128i *)(const void *)t->lo_masks[1]);
-            __m128i hi1_128 = _mm_loadu_si128((const __m128i *)(const void *)t->hi_masks[1]);
-            __m512i lo1 = _mm512_broadcast_i32x4(lo1_128);
-            __m512i hi1 = _mm512_broadcast_i32x4(hi1_128);
+        if (t->fp_len == 3u) {
+            __m512i lo1 = _mm512_broadcast_i32x4(
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[1]));
+            __m512i hi1 = _mm512_broadcast_i32x4(
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[1]));
+            __m512i lo2 = _mm512_broadcast_i32x4(
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[2]));
+            __m512i hi2 = _mm512_broadcast_i32x4(
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[2]));
+
+            for (; i + 64 <= limit; i += 64) {
+                __m512i v0 = _mm512_loadu_si512((const void *)(p + i));
+                __m512i v1 = _mm512_loadu_si512((const void *)(p + i + 1));
+                __m512i v2 = _mm512_loadu_si512((const void *)(p + i + 2));
+                __m512i r0 = _mm512_and_si512(
+                    _mm512_shuffle_epi8(lo0, _mm512_and_si512(v0, nib)),
+                    _mm512_shuffle_epi8(hi0, _mm512_and_si512(_mm512_srli_epi16(v0, 4), nib)));
+                __m512i r1 = _mm512_and_si512(
+                    _mm512_shuffle_epi8(lo1, _mm512_and_si512(v1, nib)),
+                    _mm512_shuffle_epi8(hi1, _mm512_and_si512(_mm512_srli_epi16(v1, 4), nib)));
+                __m512i r2 = _mm512_and_si512(
+                    _mm512_shuffle_epi8(lo2, _mm512_and_si512(v2, nib)),
+                    _mm512_shuffle_epi8(hi2, _mm512_and_si512(_mm512_srli_epi16(v2, 4), nib)));
+                __m512i cand = _mm512_and_si512(_mm512_and_si512(r0, r1), r2);
+                uint64_t nz = (uint64_t)_mm512_test_epi8_mask(cand, cand);
+                if (CRG_UNLIKELY(nz != 0)) {
+                    alignas(64) uint8_t lane_masks[64];
+                    _mm512_store_si512((void *)lane_masks, cand);
+                    while (nz != 0) {
+                        int bit = __builtin_ctzll((unsigned long long)nz);
+                        nz &= nz - 1;
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
+                                                      (uint16_t)lane_masks[bit], out_start,
+                                                      out_end)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else if (t->fp_len == 2u) {
+            __m512i lo1 = _mm512_broadcast_i32x4(
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[1]));
+            __m512i hi1 = _mm512_broadcast_i32x4(
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[1]));
 
             for (; i + 64 <= limit; i += 64) {
                 __m512i v0 = _mm512_loadu_si512((const void *)(p + i));
@@ -733,7 +1177,8 @@ static CRG_TARGET_AVX512 bool simd_teddy_find_avx512(const crg_teddy_t *t, const
                         int bit = __builtin_ctzll((unsigned long long)nz);
                         nz &= nz - 1;
                         if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
-                                                      lane_masks[bit], out_start, out_end)) {
+                                                      (uint16_t)lane_masks[bit], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -753,7 +1198,8 @@ static CRG_TARGET_AVX512 bool simd_teddy_find_avx512(const crg_teddy_t *t, const
                         int bit = __builtin_ctzll((unsigned long long)nz);
                         nz &= nz - 1;
                         if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
-                                                      lane_masks[bit], out_start, out_end)) {
+                                                      (uint16_t)lane_masks[bit], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -764,25 +1210,36 @@ static CRG_TARGET_AVX512 bool simd_teddy_find_avx512(const crg_teddy_t *t, const
 
     if (i + 32 <= limit) {
         __m256i lo0 = _mm256_broadcastsi128_si256(
-            _mm_loadu_si128((const __m128i *)(const void *)t->lo_masks[0]));
+            _mm_load_si128((const __m128i *)(const void *)t->lo_masks[0]));
         __m256i hi0 = _mm256_broadcastsi128_si256(
-            _mm_loadu_si128((const __m128i *)(const void *)t->hi_masks[0]));
-        __m256i nib = _mm256_set1_epi8(0x0F);
+            _mm_load_si128((const __m128i *)(const void *)t->hi_masks[0]));
+        __m256i nib256 = _mm256_set1_epi8(0x0F);
         __m256i zero = _mm256_setzero_si256();
         __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
         __m256i cand = _mm256_and_si256(
-            _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, nib)),
-            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib)));
-        if (t->fp_len == 2) {
+            _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, nib256)),
+            _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib256)));
+        if (t->fp_len >= 2u) {
             __m256i lo1 = _mm256_broadcastsi128_si256(
-                _mm_loadu_si128((const __m128i *)(const void *)t->lo_masks[1]));
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[1]));
             __m256i hi1 = _mm256_broadcastsi128_si256(
-                _mm_loadu_si128((const __m128i *)(const void *)t->hi_masks[1]));
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[1]));
             __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 1));
             __m256i r1 = _mm256_and_si256(
-                _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, nib)),
-                _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib)));
+                _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, nib256)),
+                _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib256)));
             cand = _mm256_and_si256(cand, r1);
+            if (t->fp_len == 3u) {
+                __m256i lo2 = _mm256_broadcastsi128_si256(
+                    _mm_load_si128((const __m128i *)(const void *)t->lo_masks[2]));
+                __m256i hi2 = _mm256_broadcastsi128_si256(
+                    _mm_load_si128((const __m128i *)(const void *)t->hi_masks[2]));
+                __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 2));
+                __m256i r2 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo2, _mm256_and_si256(v2, nib256)),
+                    _mm256_shuffle_epi8(hi2, _mm256_and_si256(_mm256_srli_epi16(v2, 4), nib256)));
+                cand = _mm256_and_si256(cand, r2);
+            }
         }
         uint32_t nz = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(cand, zero));
         if (CRG_UNLIKELY(nz != 0)) {
@@ -791,8 +1248,8 @@ static CRG_TARGET_AVX512 bool simd_teddy_find_avx512(const crg_teddy_t *t, const
             while (nz != 0) {
                 int bit = __builtin_ctz(nz);
                 nz &= nz - 1;
-                if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit, lane_masks[bit],
-                                              out_start, out_end)) {
+                if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
+                                              (uint16_t)lane_masks[bit], out_start, out_end)) {
                     return true;
                 }
             }
@@ -1130,6 +1587,149 @@ static CRG_TARGET_AVX2 const char *simd_find_lit_avx2(const crg_lit_finder_t *f,
     return nullptr;
 }
 
+static CRG_TARGET_AVX2 const char *simd_memchr_set_avx2(const char *hay, const uint8_t *set,
+                                                        size_t set_len, size_t len) {
+    if (len == 0 || set_len == 0) {
+        return nullptr;
+    }
+    if (set_len == 1) {
+        return simd_memchr_avx2(hay, set[0], len);
+    }
+    if (set_len == 2) {
+        return simd_memchr2_avx2(hay, set[0], set[1], len);
+    }
+    bool all_ascii = true;
+    for (size_t k = 0; k < set_len; ++k) {
+        if (set[k] >= 0x80u) {
+            all_ascii = false;
+            break;
+        }
+    }
+    const unsigned char *p = (const unsigned char *)hay;
+    size_t i = 0;
+    if (all_ascii) {
+        alignas(16) uint8_t lo_tab[16] = {0};
+        alignas(16) uint8_t hi_tab[16] = {0};
+        for (unsigned h = 0; h < 8; ++h) {
+            hi_tab[h] = (uint8_t)(1u << h);
+        }
+        for (size_t k = 0; k < set_len; ++k) {
+            lo_tab[set[k] & 0x0Fu] |= (uint8_t)(1u << (set[k] >> 4));
+        }
+        if (len >= 32) {
+            __m256i vlo = _mm256_broadcastsi128_si256(
+                _mm_load_si128((const __m128i *)(const void *)lo_tab));
+            __m256i vhi = _mm256_broadcastsi128_si256(
+                _mm_load_si128((const __m128i *)(const void *)hi_tab));
+            __m256i nib = _mm256_set1_epi8(0x0F);
+            __m256i zero = _mm256_setzero_si256();
+            for (; i + 32 <= len; i += 32) {
+                __m256i v = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+                __m256i r = _mm256_and_si256(
+                    _mm256_shuffle_epi8(vlo, _mm256_and_si256(v, nib)),
+                    _mm256_shuffle_epi8(vhi, _mm256_and_si256(_mm256_srli_epi16(v, 4), nib)));
+                if (CRG_UNLIKELY(!_mm256_testz_si256(r, r))) {
+                    uint32_t nz = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(r, zero));
+                    return (const char *)(p + i + (size_t)__builtin_ctz(nz));
+                }
+            }
+        }
+        for (; i < len; ++i) {
+            if ((lo_tab[p[i] & 0x0Fu] & hi_tab[p[i] >> 4]) != 0) {
+                return (const char *)(p + i);
+            }
+        }
+        return nullptr;
+    }
+    return memchr_set_scalar(hay, set, set_len, len);
+}
+
+static inline CRG_TARGET_AVX2 __m256i avx2_class_mask(const crg_class_lit_t *cl, __m256i vc,
+                                                      __m256i lo_lut, __m256i hi_lut, __m256i nib,
+                                                      __m256i zero) {
+    __m256i cm = zero;
+    switch (cl->cc) {
+    case CRG_CC_DIGIT:
+    case CRG_CC_UPPER:
+    case CRG_CC_LOWER:
+    case CRG_CC_RANGE: {
+        __m256i vlo = _mm256_set1_epi8((char)cl->range_lo);
+        __m256i vspan = _mm256_set1_epi8((char)(uint8_t)(cl->range_hi - cl->range_lo));
+        cm = _mm256_cmpeq_epi8(_mm256_subs_epu8(_mm256_sub_epi8(vc, vlo), vspan), zero);
+        break;
+    }
+    case CRG_CC_ALPHA: {
+        __m256i vlow = _mm256_or_si256(vc, _mm256_set1_epi8(0x20));
+        cm = _mm256_cmpeq_epi8(
+            _mm256_subs_epu8(_mm256_sub_epi8(vlow, _mm256_set1_epi8('a')), _mm256_set1_epi8(25)),
+            zero);
+        break;
+    }
+    case CRG_CC_SPACE: {
+        __m256i m_ctrl = _mm256_cmpeq_epi8(
+            _mm256_subs_epu8(_mm256_sub_epi8(vc, _mm256_set1_epi8(0x09)), _mm256_set1_epi8(4)),
+            zero);
+        __m256i m_sp = _mm256_cmpeq_epi8(vc, _mm256_set1_epi8(' '));
+        cm = _mm256_or_si256(m_ctrl, m_sp);
+        break;
+    }
+    case CRG_CC_WORD:
+    case CRG_CC_LUT: {
+        __m256i r = _mm256_and_si256(
+            _mm256_shuffle_epi8(lo_lut, _mm256_and_si256(vc, nib)),
+            _mm256_shuffle_epi8(hi_lut, _mm256_and_si256(_mm256_srli_epi16(vc, 4), nib)));
+        // 0xFF where r != 0, 0x00 where r == 0
+        cm = _mm256_andnot_si256(_mm256_cmpeq_epi8(r, zero), _mm256_set1_epi8((char)0xFF));
+        break;
+    }
+    }
+    if (cl->allow_non_ascii) {
+        // Signed vc < 0 iff unsigned vc >= 0x80
+        cm = _mm256_or_si256(cm, _mm256_cmpgt_epi8(zero, vc));
+    }
+    return cm;
+}
+
+static CRG_TARGET_AVX2 const char *simd_find_class_lit_avx2(const crg_class_lit_t *cl,
+                                                            const char *hay, size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    const size_t limit = len - 1;
+    const size_t lit_off = cl->lit_is_second ? 1u : 0u;
+    const size_t cc_off = cl->lit_is_second ? 0u : 1u;
+    const uint8_t lit = cl->lit;
+    const uint8_t ci_mask = (cl->case_insensitive && lit >= 'a' && lit <= 'z') ? 0x20u : 0x00u;
+    size_t i = 0;
+
+    if (limit >= 32) {
+        __m256i vlit = _mm256_set1_epi8((char)lit);
+        __m256i vci = _mm256_set1_epi8((char)ci_mask);
+        __m256i lo_lut = _mm256_broadcastsi128_si256(
+            _mm_load_si128((const __m128i *)(const void *)cl->lo_lut));
+        __m256i hi_lut = _mm256_broadcastsi128_si256(
+            _mm_load_si128((const __m128i *)(const void *)cl->hi_lut));
+        __m256i nib = _mm256_set1_epi8(0x0F);
+        __m256i zero = _mm256_setzero_si256();
+
+        for (; i + 32 <= limit; i += 32) {
+            __m256i vl = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + lit_off));
+            if (ci_mask != 0) {
+                vl = _mm256_or_si256(vl, vci);
+            }
+            __m256i eq_lit = _mm256_cmpeq_epi8(vl, vlit);
+            __m256i vc = _mm256_loadu_si256((const __m256i *)(const void *)(hay + i + cc_off));
+            __m256i eq_cc = avx2_class_mask(cl, vc, lo_lut, hi_lut, nib, zero);
+            uint32_t mask = (uint32_t)_mm256_movemask_epi8(_mm256_and_si256(eq_lit, eq_cc));
+            if (CRG_UNLIKELY(mask != 0)) {
+                return hay + i + (size_t)__builtin_ctz(mask);
+            }
+        }
+    }
+
+    return class_lit_scan_tail(cl, hay, i, limit);
+}
+
 static CRG_TARGET_AVX2 bool simd_teddy_find_avx2(const crg_teddy_t *t, const char *haystack,
                                                  size_t len, size_t *out_start, size_t *out_end) {
     if (t->count == 0 || len < t->min_len) {
@@ -1138,20 +1738,132 @@ static CRG_TARGET_AVX2 bool simd_teddy_find_avx2(const crg_teddy_t *t, const cha
     const size_t limit = len - t->min_len + 1;
     const unsigned char *p = (const unsigned char *)haystack;
     size_t i = 0;
+    __m256i nib = _mm256_set1_epi8(0x0F);
+    __m256i zero = _mm256_setzero_si256();
 
+    if (t->fat) {
+        // Classic Hyperscan 16-bucket Fat Teddy:
+        // Duplicate 16 haystack bytes into both 128-bit lanes so ONE vpshufb checks
+        // buckets 0..7 (lane 0) and buckets 8..15 (lane 1) simultaneously!
+        if (limit >= 16) {
+            __m256i lo0 = _mm256_load_si256((const __m256i *)(const void *)t->lo_masks[0]);
+            __m256i hi0 = _mm256_load_si256((const __m256i *)(const void *)t->hi_masks[0]);
+            __m256i lo1 = (t->fp_len >= 2u)
+                              ? _mm256_load_si256((const __m256i *)(const void *)t->lo_masks[1])
+                              : lo0;
+            __m256i hi1 = (t->fp_len >= 2u)
+                              ? _mm256_load_si256((const __m256i *)(const void *)t->hi_masks[1])
+                              : hi0;
+            __m256i lo2 = (t->fp_len == 3u)
+                              ? _mm256_load_si256((const __m256i *)(const void *)t->lo_masks[2])
+                              : lo0;
+            __m256i hi2 = (t->fp_len == 3u)
+                              ? _mm256_load_si256((const __m256i *)(const void *)t->hi_masks[2])
+                              : hi0;
+            __m128i zero128 = _mm_setzero_si128();
+
+            for (; i + 16 <= limit; i += 16) {
+                __m256i v0 = _mm256_broadcastsi128_si256(
+                    _mm_loadu_si128((const __m128i *)(const void *)(p + i)));
+                __m256i cand = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, nib)),
+                    _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib)));
+
+                if (t->fp_len >= 2u) {
+                    __m256i v1 = _mm256_broadcastsi128_si256(
+                        _mm_loadu_si128((const __m128i *)(const void *)(p + i + 1)));
+                    __m256i r1 = _mm256_and_si256(
+                        _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, nib)),
+                        _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib)));
+                    cand = _mm256_and_si256(cand, r1);
+                    if (t->fp_len == 3u) {
+                        __m256i v2 = _mm256_broadcastsi128_si256(
+                            _mm_loadu_si128((const __m128i *)(const void *)(p + i + 2)));
+                        __m256i r2 = _mm256_and_si256(
+                            _mm256_shuffle_epi8(lo2, _mm256_and_si256(v2, nib)),
+                            _mm256_shuffle_epi8(hi2,
+                                                _mm256_and_si256(_mm256_srli_epi16(v2, 4), nib)));
+                        cand = _mm256_and_si256(cand, r2);
+                    }
+                }
+
+                if (CRG_UNLIKELY(!_mm256_testz_si256(cand, cand))) {
+                    __m128i c_lo = _mm256_castsi256_si128(cand);
+                    __m128i c_hi = _mm256_extracti128_si256(cand, 1);
+                    uint32_t nz = (~(uint32_t)_mm_movemask_epi8(
+                                      _mm_cmpeq_epi8(_mm_or_si128(c_lo, c_hi), zero128))) &
+                                  0xFFFFu;
+                    alignas(16) uint8_t lm_lo[16];
+                    alignas(16) uint8_t lm_hi[16];
+                    _mm_store_si128((__m128i *)(void *)lm_lo, c_lo);
+                    _mm_store_si128((__m128i *)(void *)lm_hi, c_hi);
+                    while (nz != 0) {
+                        int bit = __builtin_ctz(nz);
+                        nz &= nz - 1;
+                        uint16_t bm =
+                            (uint16_t)((unsigned)lm_lo[bit] | ((unsigned)lm_hi[bit] << 8));
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit, bm,
+                                                      out_start, out_end)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+        return teddy_scan_tail(t, haystack, len, i, limit, out_start, out_end);
+    }
+
+    // 8-bucket Slim Teddy: 32 haystack bytes per iteration
     if (limit >= 32) {
         __m256i lo0 = _mm256_broadcastsi128_si256(
-            _mm_loadu_si128((const __m128i *)(const void *)t->lo_masks[0]));
+            _mm_load_si128((const __m128i *)(const void *)t->lo_masks[0]));
         __m256i hi0 = _mm256_broadcastsi128_si256(
-            _mm_loadu_si128((const __m128i *)(const void *)t->hi_masks[0]));
-        __m256i nib = _mm256_set1_epi8(0x0F);
-        __m256i zero = _mm256_setzero_si256();
+            _mm_load_si128((const __m128i *)(const void *)t->hi_masks[0]));
 
-        if (t->fp_len == 2) {
+        if (t->fp_len == 3u) {
             __m256i lo1 = _mm256_broadcastsi128_si256(
-                _mm_loadu_si128((const __m128i *)(const void *)t->lo_masks[1]));
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[1]));
             __m256i hi1 = _mm256_broadcastsi128_si256(
-                _mm_loadu_si128((const __m128i *)(const void *)t->hi_masks[1]));
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[1]));
+            __m256i lo2 = _mm256_broadcastsi128_si256(
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[2]));
+            __m256i hi2 = _mm256_broadcastsi128_si256(
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[2]));
+
+            for (; i + 32 <= limit; i += 32) {
+                __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
+                __m256i v1 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 1));
+                __m256i v2 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i + 2));
+                __m256i r0 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo0, _mm256_and_si256(v0, nib)),
+                    _mm256_shuffle_epi8(hi0, _mm256_and_si256(_mm256_srli_epi16(v0, 4), nib)));
+                __m256i r1 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo1, _mm256_and_si256(v1, nib)),
+                    _mm256_shuffle_epi8(hi1, _mm256_and_si256(_mm256_srli_epi16(v1, 4), nib)));
+                __m256i r2 = _mm256_and_si256(
+                    _mm256_shuffle_epi8(lo2, _mm256_and_si256(v2, nib)),
+                    _mm256_shuffle_epi8(hi2, _mm256_and_si256(_mm256_srli_epi16(v2, 4), nib)));
+                __m256i cand = _mm256_and_si256(_mm256_and_si256(r0, r1), r2);
+                if (CRG_UNLIKELY(!_mm256_testz_si256(cand, cand))) {
+                    uint32_t nz = ~(uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(cand, zero));
+                    alignas(32) uint8_t lane_masks[32];
+                    _mm256_store_si256((__m256i *)(void *)lane_masks, cand);
+                    while (nz != 0) {
+                        int bit = __builtin_ctz(nz);
+                        nz &= nz - 1;
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
+                                                      (uint16_t)lane_masks[bit], out_start,
+                                                      out_end)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        } else if (t->fp_len == 2u) {
+            __m256i lo1 = _mm256_broadcastsi128_si256(
+                _mm_load_si128((const __m128i *)(const void *)t->lo_masks[1]));
+            __m256i hi1 = _mm256_broadcastsi128_si256(
+                _mm_load_si128((const __m128i *)(const void *)t->hi_masks[1]));
 
             for (; i + 32 <= limit; i += 32) {
                 __m256i v0 = _mm256_loadu_si256((const __m256i *)(const void *)(p + i));
@@ -1171,7 +1883,8 @@ static CRG_TARGET_AVX2 bool simd_teddy_find_avx2(const crg_teddy_t *t, const cha
                         int bit = __builtin_ctz(nz);
                         nz &= nz - 1;
                         if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
-                                                      lane_masks[bit], out_start, out_end)) {
+                                                      (uint16_t)lane_masks[bit], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -1191,7 +1904,8 @@ static CRG_TARGET_AVX2 bool simd_teddy_find_avx2(const crg_teddy_t *t, const cha
                         int bit = __builtin_ctz(nz);
                         nz &= nz - 1;
                         if (teddy_verify_at_scalar_eq(t, haystack, len, i + (size_t)bit,
-                                                      lane_masks[bit], out_start, out_end)) {
+                                                      (uint16_t)lane_masks[bit], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -1441,6 +2155,115 @@ static const char *simd_find_lit_sse2(const crg_lit_finder_t *f, const char *hay
     return nullptr;
 }
 
+static const char *simd_memchr_set_sse2(const char *hay, const uint8_t *set, size_t set_len,
+                                        size_t len) {
+    if (len == 0 || set_len == 0) {
+        return nullptr;
+    }
+    if (set_len == 1) {
+        return simd_memchr_sse2(hay, set[0], len);
+    }
+    if (set_len == 2) {
+        return simd_memchr2_sse2(hay, set[0], set[1], len);
+    }
+    if (set_len <= 4 && len >= 16) {
+        const unsigned char *p = (const unsigned char *)hay;
+        size_t i = 0;
+        __m128i v0 = _mm_set1_epi8((char)set[0]);
+        __m128i v1 = _mm_set1_epi8((char)set[1]);
+        __m128i v2 = _mm_set1_epi8((char)set[2]);
+        __m128i v3 = _mm_set1_epi8((char)set[set_len == 4 ? 3 : 0]);
+        for (; i + 16 <= len; i += 16) {
+            __m128i c = _mm_loadu_si128((const __m128i *)(const void *)(p + i));
+            __m128i eq = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(c, v0), _mm_cmpeq_epi8(c, v1)),
+                                      _mm_or_si128(_mm_cmpeq_epi8(c, v2), _mm_cmpeq_epi8(c, v3)));
+            uint32_t mask = (uint32_t)_mm_movemask_epi8(eq);
+            if (mask != 0) {
+                return (const char *)(p + i + (size_t)__builtin_ctz(mask));
+            }
+        }
+        return memchr_set_scalar(hay + i, set, set_len, len - i);
+    }
+    return memchr_set_scalar(hay, set, set_len, len);
+}
+
+static const char *simd_find_class_lit_sse2(const crg_class_lit_t *cl, const char *hay,
+                                            size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    const size_t limit = len - 1;
+    if (cl->cc == CRG_CC_LUT || limit < 16) {
+        return class_lit_scan_tail(cl, hay, 0, limit);
+    }
+
+    const size_t lit_off = cl->lit_is_second ? 1u : 0u;
+    const size_t cc_off = cl->lit_is_second ? 0u : 1u;
+    const uint8_t lit = cl->lit;
+    const uint8_t ci_mask = (cl->case_insensitive && lit >= 'a' && lit <= 'z') ? 0x20u : 0x00u;
+    __m128i vlit = _mm_set1_epi8((char)lit);
+    __m128i vci = _mm_set1_epi8((char)ci_mask);
+    __m128i zero = _mm_setzero_si128();
+    size_t i = 0;
+
+    for (; i + 16 <= limit; i += 16) {
+        __m128i vl = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + lit_off));
+        if (ci_mask != 0) {
+            vl = _mm_or_si128(vl, vci);
+        }
+        __m128i eq_lit = _mm_cmpeq_epi8(vl, vlit);
+        __m128i vc = _mm_loadu_si128((const __m128i *)(const void *)(hay + i + cc_off));
+        __m128i eq_cc = zero;
+        switch (cl->cc) {
+        case CRG_CC_DIGIT:
+        case CRG_CC_UPPER:
+        case CRG_CC_LOWER:
+        case CRG_CC_RANGE:
+            eq_cc = _mm_cmpeq_epi8(
+                _mm_subs_epu8(_mm_sub_epi8(vc, _mm_set1_epi8((char)cl->range_lo)),
+                              _mm_set1_epi8((char)(uint8_t)(cl->range_hi - cl->range_lo))),
+                zero);
+            break;
+        case CRG_CC_ALPHA:
+            eq_cc = _mm_cmpeq_epi8(
+                _mm_subs_epu8(_mm_sub_epi8(_mm_or_si128(vc, _mm_set1_epi8(0x20)),
+                                           _mm_set1_epi8('a')),
+                              _mm_set1_epi8(25)),
+                zero);
+            break;
+        case CRG_CC_SPACE:
+            eq_cc = _mm_or_si128(
+                _mm_cmpeq_epi8(
+                    _mm_subs_epu8(_mm_sub_epi8(vc, _mm_set1_epi8(0x09)), _mm_set1_epi8(4)), zero),
+                _mm_cmpeq_epi8(vc, _mm_set1_epi8(' ')));
+            break;
+        case CRG_CC_WORD: {
+            __m128i is_alpha = _mm_cmpeq_epi8(
+                _mm_subs_epu8(_mm_sub_epi8(_mm_or_si128(vc, _mm_set1_epi8(0x20)),
+                                           _mm_set1_epi8('a')),
+                              _mm_set1_epi8(25)),
+                zero);
+            __m128i is_dig = _mm_cmpeq_epi8(
+                _mm_subs_epu8(_mm_sub_epi8(vc, _mm_set1_epi8('0')), _mm_set1_epi8(9)), zero);
+            eq_cc = _mm_or_si128(_mm_or_si128(is_alpha, is_dig),
+                                 _mm_cmpeq_epi8(vc, _mm_set1_epi8('_')));
+            break;
+        }
+        case CRG_CC_LUT:
+            break;
+        }
+        if (cl->allow_non_ascii) {
+            eq_cc = _mm_or_si128(eq_cc, _mm_cmpgt_epi8(zero, vc));
+        }
+        uint32_t mask = (uint32_t)_mm_movemask_epi8(_mm_and_si128(eq_lit, eq_cc));
+        if (CRG_UNLIKELY(mask != 0)) {
+            return hay + i + (size_t)__builtin_ctz(mask);
+        }
+    }
+
+    return class_lit_scan_tail(cl, hay, i, limit);
+}
+
 // SSE2 baseline does not guarantee SSSE3 (pshufb), so Teddy uses fast nibble-table scalar lookup.
 static bool simd_teddy_find_sse2(const crg_teddy_t *t, const char *haystack, size_t len,
                                  size_t *out_start, size_t *out_end) {
@@ -1454,9 +2277,11 @@ typedef struct {
     const char *(*memchr_fn)(const char *, uint8_t, size_t);
     const char *(*memrchr_fn)(const char *, uint8_t, size_t);
     const char *(*memchr2_fn)(const char *, uint8_t, uint8_t, size_t);
+    const char *(*memchr_set_fn)(const char *, const uint8_t *, size_t, size_t);
     size_t (*count_nl_fn)(const char *, size_t);
     bool (*eq_ci_fn)(const char *, const char *, size_t);
     const char *(*find_lit_fn)(const crg_lit_finder_t *, const char *, size_t);
+    const char *(*find_class_lit_fn)(const crg_class_lit_t *, const char *, size_t);
     bool (*teddy_find_fn)(const crg_teddy_t *, const char *, size_t, size_t *, size_t *);
 } crg_x86_simd_dispatch_t;
 
@@ -1464,9 +2289,11 @@ static crg_x86_simd_dispatch_t g_simd_dispatch = {
     .memchr_fn = simd_memchr_sse2,
     .memrchr_fn = simd_memrchr_sse2,
     .memchr2_fn = simd_memchr2_sse2,
+    .memchr_set_fn = simd_memchr_set_sse2,
     .count_nl_fn = simd_count_nl_sse2,
     .eq_ci_fn = simd_eq_ci_sse2,
     .find_lit_fn = simd_find_lit_sse2,
+    .find_class_lit_fn = simd_find_class_lit_sse2,
     .teddy_find_fn = simd_teddy_find_sse2,
 };
 static pthread_once_t g_simd_once = PTHREAD_ONCE_INIT;
@@ -1514,17 +2341,21 @@ static void simd_dispatch_init(void) {
         g_simd_dispatch.memchr_fn = simd_memchr_avx512;
         g_simd_dispatch.memrchr_fn = simd_memrchr_avx512;
         g_simd_dispatch.memchr2_fn = simd_memchr2_avx512;
+        g_simd_dispatch.memchr_set_fn = simd_memchr_set_avx512;
         g_simd_dispatch.count_nl_fn = simd_count_nl_avx512;
         g_simd_dispatch.eq_ci_fn = simd_eq_ci_avx512;
         g_simd_dispatch.find_lit_fn = simd_find_lit_avx512;
+        g_simd_dispatch.find_class_lit_fn = simd_find_class_lit_avx512;
         g_simd_dispatch.teddy_find_fn = simd_teddy_find_avx512;
     } else if (has_avx2) {
         g_simd_dispatch.memchr_fn = simd_memchr_avx2;
         g_simd_dispatch.memrchr_fn = simd_memrchr_avx2;
         g_simd_dispatch.memchr2_fn = simd_memchr2_avx2;
+        g_simd_dispatch.memchr_set_fn = simd_memchr_set_avx2;
         g_simd_dispatch.count_nl_fn = simd_count_nl_avx2;
         g_simd_dispatch.eq_ci_fn = simd_eq_ci_avx2;
         g_simd_dispatch.find_lit_fn = simd_find_lit_avx2;
+        g_simd_dispatch.find_class_lit_fn = simd_find_class_lit_avx2;
         g_simd_dispatch.teddy_find_fn = simd_teddy_find_avx2;
     }
     atomic_store_explicit(&g_simd_ready, true, memory_order_release);
@@ -1555,6 +2386,12 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
     return g_simd_dispatch.memchr2_fn(haystack, b1, b2, len);
 }
 
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    simd_dispatch_ensure();
+    return g_simd_dispatch.memchr_set_fn(haystack, set, set_len, len);
+}
+
 size_t crg_simd_count_nl(const char *buf, size_t len) {
     simd_dispatch_ensure();
     return g_simd_dispatch.count_nl_fn(buf, len);
@@ -1568,6 +2405,11 @@ bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
     simd_dispatch_ensure();
     return g_simd_dispatch.find_lit_fn(f, haystack, len);
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    simd_dispatch_ensure();
+    return g_simd_dispatch.find_class_lit_fn(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
@@ -1590,6 +2432,11 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
     return simd_memchr2_avx512(haystack, b1, b2, len);
 }
 
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    return simd_memchr_set_avx512(haystack, set, set_len, len);
+}
+
 size_t crg_simd_count_nl(const char *buf, size_t len) {
     return simd_count_nl_avx512(buf, len);
 }
@@ -1600,6 +2447,10 @@ bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
 
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
     return simd_find_lit_avx512(f, haystack, len);
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    return simd_find_class_lit_avx512(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
@@ -1621,6 +2472,11 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
     return simd_memchr2_avx2(haystack, b1, b2, len);
 }
 
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    return simd_memchr_set_avx2(haystack, set, set_len, len);
+}
+
 size_t crg_simd_count_nl(const char *buf, size_t len) {
     return simd_count_nl_avx2(buf, len);
 }
@@ -1631,6 +2487,10 @@ bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
 
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
     return simd_find_lit_avx2(f, haystack, len);
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    return simd_find_class_lit_avx2(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
@@ -1729,18 +2589,54 @@ static CRG_TARGET_SVE2 const char *simd_memchr2_sve2(const char *hay, uint8_t b1
     if (len == 0) {
         return nullptr;
     }
+    uint8_t set16[16];
+    set16[0] = b1;
+    for (size_t k = 1; k < 16; ++k) {
+        set16[k] = b2;
+    }
+    svuint8_t pat = svld1rq_u8(svptrue_b8(), set16);
     const uint8_t *p = (const uint8_t *)hay;
     const uint64_t vl = svcntb();
     for (uint64_t i = 0; i < (uint64_t)len; i += vl) {
         svbool_t pg = svwhilelt_b8_u64(i, (uint64_t)len);
         svuint8_t chunk = svld1_u8(pg, p + i);
-        svbool_t cmp = svorr_b_z(pg, svcmpeq_n_u8(pg, chunk, b1), svcmpeq_n_u8(pg, chunk, b2));
+        svbool_t cmp = svmatch_u8(pg, chunk, pat);
         if (svptest_any(pg, cmp)) {
             uint64_t lane = svcntp_b8(pg, svbrkb_b_z(pg, cmp));
             return (const char *)(p + i + lane);
         }
     }
     return nullptr;
+}
+
+static CRG_TARGET_SVE2 const char *simd_memchr_set_sve2(const char *hay, const uint8_t *set,
+                                                        size_t set_len, size_t len) {
+    if (len == 0 || set_len == 0) {
+        return nullptr;
+    }
+    if (set_len == 1) {
+        return simd_memchr_sve2(hay, set[0], len);
+    }
+    if (set_len <= 16) {
+        uint8_t set16[16];
+        for (size_t k = 0; k < 16; ++k) {
+            set16[k] = set[k < set_len ? k : 0];
+        }
+        svuint8_t pat = svld1rq_u8(svptrue_b8(), set16);
+        const uint8_t *p = (const uint8_t *)hay;
+        const uint64_t vl = svcntb();
+        for (uint64_t i = 0; i < (uint64_t)len; i += vl) {
+            svbool_t pg = svwhilelt_b8_u64(i, (uint64_t)len);
+            svuint8_t chunk = svld1_u8(pg, p + i);
+            svbool_t cmp = svmatch_u8(pg, chunk, pat);
+            if (svptest_any(pg, cmp)) {
+                uint64_t lane = svcntp_b8(pg, svbrkb_b_z(pg, cmp));
+                return (const char *)(p + i + lane);
+            }
+        }
+        return nullptr;
+    }
+    return memchr_set_scalar(hay, set, set_len, len);
 }
 
 static CRG_TARGET_SVE2 size_t simd_count_nl_sve2(const char *buf, size_t len) {
@@ -1835,6 +2731,77 @@ static CRG_TARGET_SVE2 const char *simd_find_lit_sve2(const crg_lit_finder_t *f,
     return nullptr;
 }
 
+static CRG_TARGET_SVE2 const char *simd_find_class_lit_sve2(const crg_class_lit_t *cl,
+                                                            const char *hay, size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    const uint64_t limit = (uint64_t)(len - 1);
+    const size_t lit_off = cl->lit_is_second ? 1u : 0u;
+    const size_t cc_off = cl->lit_is_second ? 0u : 1u;
+    const uint8_t lit = cl->lit;
+    const uint8_t ci_mask = (cl->case_insensitive && lit >= 'a' && lit <= 'z') ? 0x20u : 0x00u;
+    const uint8_t *p = (const uint8_t *)hay;
+    const uint64_t vl = svcntb();
+    svbool_t pg16 = svwhilelt_b8_u64(0u, 16u);
+    svuint8_t lo_lut = svld1_u8(pg16, cl->lo_lut);
+    svuint8_t hi_lut = svld1_u8(pg16, cl->hi_lut);
+    static const uint8_t k_digits16[16] = {'0', '1', '2', '3', '4', '5', '6', '7',
+                                           '8', '9', '0', '0', '0', '0', '0', '0'};
+    static const uint8_t k_space16[16] = {' ',  '\t', '\n', '\v', '\f', '\r', ' ', ' ',
+                                          ' ',  ' ',  ' ',  ' ',  ' ',  ' ',  ' ', ' '};
+    svuint8_t pat_digits = svld1rq_u8(svptrue_b8(), k_digits16);
+    svuint8_t pat_space = svld1rq_u8(svptrue_b8(), k_space16);
+
+    for (uint64_t i = 0; i < limit; i += vl) {
+        svbool_t pg = svwhilelt_b8_u64(i, limit);
+        svuint8_t vl_vec = svld1_u8(pg, p + i + lit_off);
+        if (ci_mask != 0) {
+            vl_vec = svorr_n_u8_x(pg, vl_vec, ci_mask);
+        }
+        svbool_t eq_lit = svcmpeq_n_u8(pg, vl_vec, lit);
+        if (CRG_UNLIKELY(svptest_any(pg, eq_lit))) {
+            svuint8_t vc = svld1_u8(eq_lit, p + i + cc_off);
+            svbool_t eq_cc = svpfalse_b();
+            switch (cl->cc) {
+            case CRG_CC_DIGIT:
+                eq_cc = svmatch_u8(eq_lit, vc, pat_digits);
+                break;
+            case CRG_CC_SPACE:
+                eq_cc = svmatch_u8(eq_lit, vc, pat_space);
+                break;
+            case CRG_CC_UPPER:
+            case CRG_CC_LOWER:
+            case CRG_CC_RANGE:
+                eq_cc = svcmple_n_u8(eq_lit, svsub_n_u8_x(eq_lit, vc, cl->range_lo),
+                                     (uint8_t)(cl->range_hi - cl->range_lo));
+                break;
+            case CRG_CC_ALPHA:
+                eq_cc = svcmple_n_u8(eq_lit,
+                                     svsub_n_u8_x(eq_lit, svorr_n_u8_x(eq_lit, vc, 0x20u),
+                                                  (uint8_t)'a'),
+                                     25u);
+                break;
+            case CRG_CC_WORD:
+            case CRG_CC_LUT: {
+                svuint8_t r = svand_u8_x(eq_lit, svtbl_u8(lo_lut, svand_n_u8_x(eq_lit, vc, 0x0Fu)),
+                                         svtbl_u8(hi_lut, svlsr_n_u8_x(eq_lit, vc, 4u)));
+                eq_cc = svcmpne_n_u8(eq_lit, r, 0u);
+                break;
+            }
+            }
+            if (cl->allow_non_ascii) {
+                eq_cc = svorr_b_z(eq_lit, eq_cc, svcmpge_n_u8(eq_lit, vc, 0x80u));
+            }
+            if (svptest_any(pg, eq_cc)) {
+                uint64_t lane = svcntp_b8(pg, svbrkb_b_z(pg, eq_cc));
+                return hay + (size_t)(i + lane);
+            }
+        }
+    }
+    return nullptr;
+}
+
 static CRG_TARGET_SVE2 bool simd_teddy_find_sve2(const crg_teddy_t *t, const char *haystack,
                                                  size_t len, size_t *out_start, size_t *out_end) {
     if (t->count == 0 || len < t->min_len) {
@@ -1844,32 +2811,84 @@ static CRG_TARGET_SVE2 bool simd_teddy_find_sve2(const crg_teddy_t *t, const cha
     const uint8_t *p = (const uint8_t *)haystack;
     const uint64_t vl = svcntb();
     svbool_t pg16 = svwhilelt_b8_u64(0u, 16u);
-    svuint8_t lo0 = svld1_u8(pg16, t->lo_masks[0]);
-    svuint8_t hi0 = svld1_u8(pg16, t->hi_masks[0]);
-    svuint8_t lo1 = (t->fp_len == 2) ? svld1_u8(pg16, t->lo_masks[1]) : lo0;
-    svuint8_t hi1 = (t->fp_len == 2) ? svld1_u8(pg16, t->hi_masks[1]) : hi0;
+    svuint8_t lo0_a = svld1_u8(pg16, t->lo_masks[0]);
+    svuint8_t hi0_a = svld1_u8(pg16, t->hi_masks[0]);
+    svuint8_t lo1_a = (t->fp_len >= 2u) ? svld1_u8(pg16, t->lo_masks[1]) : lo0_a;
+    svuint8_t hi1_a = (t->fp_len >= 2u) ? svld1_u8(pg16, t->hi_masks[1]) : hi0_a;
+    svuint8_t lo2_a = (t->fp_len == 3u) ? svld1_u8(pg16, t->lo_masks[2]) : lo0_a;
+    svuint8_t hi2_a = (t->fp_len == 3u) ? svld1_u8(pg16, t->hi_masks[2]) : hi0_a;
+
+    if (t->fat) {
+        svuint8_t lo0_b = svld1_u8(pg16, t->lo_masks[0] + 16);
+        svuint8_t hi0_b = svld1_u8(pg16, t->hi_masks[0] + 16);
+        svuint8_t lo1_b = (t->fp_len >= 2u) ? svld1_u8(pg16, t->lo_masks[1] + 16) : lo0_b;
+        svuint8_t hi1_b = (t->fp_len >= 2u) ? svld1_u8(pg16, t->hi_masks[1] + 16) : hi0_b;
+        svuint8_t lo2_b = (t->fp_len == 3u) ? svld1_u8(pg16, t->lo_masks[2] + 16) : lo0_b;
+        svuint8_t hi2_b = (t->fp_len == 3u) ? svld1_u8(pg16, t->hi_masks[2] + 16) : hi0_b;
+
+        for (uint64_t i = 0; i < limit; i += vl) {
+            svbool_t pg = svwhilelt_b8_u64(i, limit);
+            svuint8_t v0 = svld1_u8(pg, p + i);
+            svuint8_t v0_lo = svand_n_u8_x(pg, v0, 0x0Fu);
+            svuint8_t v0_hi = svlsr_n_u8_x(pg, v0, 4u);
+            svuint8_t cand_a = svand_u8_x(pg, svtbl_u8(lo0_a, v0_lo), svtbl_u8(hi0_a, v0_hi));
+            svuint8_t cand_b = svand_u8_x(pg, svtbl_u8(lo0_b, v0_lo), svtbl_u8(hi0_b, v0_hi));
+            if (t->fp_len >= 2u) {
+                svuint8_t v1 = svld1_u8(pg, p + i + 1);
+                svuint8_t v1_lo = svand_n_u8_x(pg, v1, 0x0Fu);
+                svuint8_t v1_hi = svlsr_n_u8_x(pg, v1, 4u);
+                cand_a = svand_u8_x(pg, cand_a,
+                                    svand_u8_x(pg, svtbl_u8(lo1_a, v1_lo), svtbl_u8(hi1_a, v1_hi)));
+                cand_b = svand_u8_x(pg, cand_b,
+                                    svand_u8_x(pg, svtbl_u8(lo1_b, v1_lo), svtbl_u8(hi1_b, v1_hi)));
+                if (t->fp_len == 3u) {
+                    svuint8_t v2 = svld1_u8(pg, p + i + 2);
+                    svuint8_t v2_lo = svand_n_u8_x(pg, v2, 0x0Fu);
+                    svuint8_t v2_hi = svlsr_n_u8_x(pg, v2, 4u);
+                    cand_a =
+                        svand_u8_x(pg, cand_a,
+                                   svand_u8_x(pg, svtbl_u8(lo2_a, v2_lo), svtbl_u8(hi2_a, v2_hi)));
+                    cand_b =
+                        svand_u8_x(pg, cand_b,
+                                   svand_u8_x(pg, svtbl_u8(lo2_b, v2_lo), svtbl_u8(hi2_b, v2_hi)));
+                }
+            }
+            svbool_t nz = svcmpne_n_u8(pg, svorr_u8_x(pg, cand_a, cand_b), 0u);
+            while (CRG_UNLIKELY(svptest_any(pg, nz))) {
+                uint64_t lane = svcntp_b8(pg, svbrkb_b_z(pg, nz));
+                size_t pos = (size_t)(i + lane);
+                uint16_t bm = teddy_mask_at_scalar(t, p, pos);
+                if (teddy_verify_at_scalar_eq(t, haystack, len, pos, bm, out_start, out_end)) {
+                    return true;
+                }
+                nz = svbic_b_z(pg, nz, svbrka_b_z(pg, nz));
+            }
+        }
+        return false;
+    }
 
     for (uint64_t i = 0; i < limit; i += vl) {
         svbool_t pg = svwhilelt_b8_u64(i, limit);
         svuint8_t v0 = svld1_u8(pg, p + i);
-        svuint8_t cand = svand_u8_x(pg, svtbl_u8(lo0, svand_n_u8_x(pg, v0, 0x0Fu)),
-                                    svtbl_u8(hi0, svlsr_n_u8_x(pg, v0, 4u)));
-        if (t->fp_len == 2) {
+        svuint8_t cand = svand_u8_x(pg, svtbl_u8(lo0_a, svand_n_u8_x(pg, v0, 0x0Fu)),
+                                    svtbl_u8(hi0_a, svlsr_n_u8_x(pg, v0, 4u)));
+        if (t->fp_len >= 2u) {
             svuint8_t v1 = svld1_u8(pg, p + i + 1);
-            svuint8_t r1 = svand_u8_x(pg, svtbl_u8(lo1, svand_n_u8_x(pg, v1, 0x0Fu)),
-                                      svtbl_u8(hi1, svlsr_n_u8_x(pg, v1, 4u)));
+            svuint8_t r1 = svand_u8_x(pg, svtbl_u8(lo1_a, svand_n_u8_x(pg, v1, 0x0Fu)),
+                                      svtbl_u8(hi1_a, svlsr_n_u8_x(pg, v1, 4u)));
             cand = svand_u8_x(pg, cand, r1);
+            if (t->fp_len == 3u) {
+                svuint8_t v2 = svld1_u8(pg, p + i + 2);
+                svuint8_t r2 = svand_u8_x(pg, svtbl_u8(lo2_a, svand_n_u8_x(pg, v2, 0x0Fu)),
+                                          svtbl_u8(hi2_a, svlsr_n_u8_x(pg, v2, 4u)));
+                cand = svand_u8_x(pg, cand, r2);
+            }
         }
         svbool_t nz = svcmpne_n_u8(pg, cand, 0u);
         while (CRG_UNLIKELY(svptest_any(pg, nz))) {
             uint64_t lane = svcntp_b8(pg, svbrkb_b_z(pg, nz));
             size_t pos = (size_t)(i + lane);
-            uint8_t c0 = p[pos];
-            uint8_t bm = t->lo_masks[0][c0 & 0x0Fu] & t->hi_masks[0][c0 >> 4];
-            if (t->fp_len == 2) {
-                uint8_t c1 = p[pos + 1];
-                bm &= t->lo_masks[1][c1 & 0x0Fu] & t->hi_masks[1][c1 >> 4];
-            }
+            uint16_t bm = teddy_mask_at_scalar(t, p, pos);
             if (teddy_verify_at_scalar_eq(t, haystack, len, pos, bm, out_start, out_end)) {
                 return true;
             }
@@ -2384,6 +3403,236 @@ static const char *simd_find_lit_neon(const crg_lit_finder_t *f, const char *hay
     return nullptr;
 }
 
+CRG_INLINE const char *neon_first_match2(const uint8_t *base, uint8x16_t m0, uint8x16_t m1) {
+#if CRG_NEON_FAST_SHRN_MASK
+    uint64_t b0 = neon_mask64(m0);
+    if (b0 != 0) {
+        return (const char *)(base + neon_mask64_first(b0));
+    }
+    uint64_t b1 = neon_mask64(m1);
+    return (const char *)(base + 16 + neon_mask64_first(b1));
+#else
+    uint16_t b0 = neon_movemask_u8(m0);
+    if (b0 != 0) {
+        return (const char *)(base + (size_t)__builtin_ctz((unsigned)b0));
+    }
+    uint16_t b1 = neon_movemask_u8(m1);
+    return (const char *)(base + 16 + (size_t)__builtin_ctz((unsigned)b1));
+#endif
+}
+
+static const char *simd_memchr_set_neon(const char *hay, const uint8_t *set, size_t set_len,
+                                        size_t len) {
+    if (len == 0 || set_len == 0) {
+        return nullptr;
+    }
+    if (set_len == 1) {
+        return simd_memchr_neon(hay, set[0], len);
+    }
+    if (set_len == 2) {
+        return simd_memchr2_neon(hay, set[0], set[1], len);
+    }
+    const uint8_t *p = (const uint8_t *)hay;
+    size_t i = 0;
+
+    if (set_len <= 4 && len >= 16) {
+        uint8x16_t v0 = vdupq_n_u8(set[0]);
+        uint8x16_t v1 = vdupq_n_u8(set[1]);
+        uint8x16_t v2 = vdupq_n_u8(set[2]);
+        uint8x16_t v3 = vdupq_n_u8(set[set_len == 4 ? 3 : 0]);
+        for (; i + 32 <= len; i += 32) {
+            uint8x16_t d0 = vld1q_u8(p + i);
+            uint8x16_t d1 = vld1q_u8(p + i + 16);
+            uint8x16_t c0 = vorrq_u8(vorrq_u8(vceqq_u8(d0, v0), vceqq_u8(d0, v1)),
+                                     vorrq_u8(vceqq_u8(d0, v2), vceqq_u8(d0, v3)));
+            uint8x16_t c1 = vorrq_u8(vorrq_u8(vceqq_u8(d1, v0), vceqq_u8(d1, v1)),
+                                     vorrq_u8(vceqq_u8(d1, v2), vceqq_u8(d1, v3)));
+            if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(c0, c1)) != 0)) {
+                return neon_first_match2(p + i, c0, c1);
+            }
+        }
+        return memchr_set_scalar(hay + i, set, set_len, len - i);
+    }
+
+    bool all_ascii = true;
+    for (size_t k = 0; k < set_len; ++k) {
+        if (set[k] >= 0x80u) {
+            all_ascii = false;
+            break;
+        }
+    }
+    if (all_ascii) {
+        alignas(16) uint8_t lo_tab[16] = {0};
+        alignas(16) uint8_t hi_tab[16] = {0};
+        for (unsigned h = 0; h < 8; ++h) {
+            hi_tab[h] = (uint8_t)(1u << h);
+        }
+        for (size_t k = 0; k < set_len; ++k) {
+            lo_tab[set[k] & 0x0Fu] |= (uint8_t)(1u << (set[k] >> 4));
+        }
+        if (len >= 32) {
+            uint8x16_t vlo = vld1q_u8(lo_tab);
+            uint8x16_t vhi = vld1q_u8(hi_tab);
+            uint8x16_t nib = vdupq_n_u8(0x0Fu);
+            for (; i + 32 <= len; i += 32) {
+                uint8x16_t d0 = vld1q_u8(p + i);
+                uint8x16_t d1 = vld1q_u8(p + i + 16);
+                uint8x16_t c0 = vtstq_u8(vqtbl1q_u8(vlo, vandq_u8(d0, nib)),
+                                         vqtbl1q_u8(vhi, vshrq_n_u8(d0, 4)));
+                uint8x16_t c1 = vtstq_u8(vqtbl1q_u8(vlo, vandq_u8(d1, nib)),
+                                         vqtbl1q_u8(vhi, vshrq_n_u8(d1, 4)));
+                if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(c0, c1)) != 0)) {
+                    return neon_first_match2(p + i, c0, c1);
+                }
+            }
+        }
+        for (; i < len; ++i) {
+            if ((lo_tab[p[i] & 0x0Fu] & hi_tab[p[i] >> 4]) != 0) {
+                return (const char *)(p + i);
+            }
+        }
+        return nullptr;
+    }
+
+    return memchr_set_scalar(hay, set, set_len, len);
+}
+
+static const char *simd_find_class_lit_neon(const crg_class_lit_t *cl, const char *hay,
+                                            size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    const size_t limit = len - 1;
+    const uint8_t *p = (const uint8_t *)hay;
+    const size_t lit_off = cl->lit_is_second ? 1u : 0u;
+    const size_t cc_off = cl->lit_is_second ? 0u : 1u;
+    const uint8_t lit = cl->lit;
+    const uint8_t ci_mask = (cl->case_insensitive && lit >= 'a' && lit <= 'z') ? 0x20u : 0x00u;
+    size_t i = 0;
+
+    if (limit >= 32) {
+        uint8x16_t vlit = vdupq_n_u8(lit);
+        uint8x16_t vci = vdupq_n_u8(ci_mask);
+        uint8x16_t vhi_bit = vdupq_n_u8(0x80u);
+
+        switch (cl->cc) {
+        case CRG_CC_DIGIT:
+        case CRG_CC_UPPER:
+        case CRG_CC_LOWER:
+        case CRG_CC_RANGE: {
+            uint8x16_t vlo = vdupq_n_u8(cl->range_lo);
+            uint8x16_t vspan = vdupq_n_u8((uint8_t)(cl->range_hi - cl->range_lo));
+            if (ci_mask == 0 && !cl->allow_non_ascii) {
+                for (; i + 32 <= limit; i += 32) {
+                    uint8x16_t l0 = vceqq_u8(vld1q_u8(p + i + lit_off), vlit);
+                    uint8x16_t l1 = vceqq_u8(vld1q_u8(p + i + 16 + lit_off), vlit);
+                    uint8x16_t c0 = vcleq_u8(vsubq_u8(vld1q_u8(p + i + cc_off), vlo), vspan);
+                    uint8x16_t c1 = vcleq_u8(vsubq_u8(vld1q_u8(p + i + 16 + cc_off), vlo), vspan);
+                    uint8x16_t m0 = vandq_u8(l0, c0);
+                    uint8x16_t m1 = vandq_u8(l1, c1);
+                    if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(m0, m1)) != 0)) {
+                        return neon_first_match2(p + i, m0, m1);
+                    }
+                }
+            } else {
+                for (; i + 32 <= limit; i += 32) {
+                    uint8x16_t l0 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + lit_off), vci), vlit);
+                    uint8x16_t l1 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + 16 + lit_off), vci), vlit);
+                    uint8x16_t vc0 = vld1q_u8(p + i + cc_off);
+                    uint8x16_t vc1 = vld1q_u8(p + i + 16 + cc_off);
+                    uint8x16_t c0 = vcleq_u8(vsubq_u8(vc0, vlo), vspan);
+                    uint8x16_t c1 = vcleq_u8(vsubq_u8(vc1, vlo), vspan);
+                    if (cl->allow_non_ascii) {
+                        c0 = vorrq_u8(c0, vcgeq_u8(vc0, vhi_bit));
+                        c1 = vorrq_u8(c1, vcgeq_u8(vc1, vhi_bit));
+                    }
+                    uint8x16_t m0 = vandq_u8(l0, c0);
+                    uint8x16_t m1 = vandq_u8(l1, c1);
+                    if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(m0, m1)) != 0)) {
+                        return neon_first_match2(p + i, m0, m1);
+                    }
+                }
+            }
+            break;
+        }
+        case CRG_CC_ALPHA: {
+            uint8x16_t v20 = vdupq_n_u8(0x20u);
+            uint8x16_t va = vdupq_n_u8('a');
+            uint8x16_t v25 = vdupq_n_u8(25u);
+            for (; i + 32 <= limit; i += 32) {
+                uint8x16_t l0 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + lit_off), vci), vlit);
+                uint8x16_t l1 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + 16 + lit_off), vci), vlit);
+                uint8x16_t vc0 = vld1q_u8(p + i + cc_off);
+                uint8x16_t vc1 = vld1q_u8(p + i + 16 + cc_off);
+                uint8x16_t c0 = vcleq_u8(vsubq_u8(vorrq_u8(vc0, v20), va), v25);
+                uint8x16_t c1 = vcleq_u8(vsubq_u8(vorrq_u8(vc1, v20), va), v25);
+                if (cl->allow_non_ascii) {
+                    c0 = vorrq_u8(c0, vcgeq_u8(vc0, vhi_bit));
+                    c1 = vorrq_u8(c1, vcgeq_u8(vc1, vhi_bit));
+                }
+                uint8x16_t m0 = vandq_u8(l0, c0);
+                uint8x16_t m1 = vandq_u8(l1, c1);
+                if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(m0, m1)) != 0)) {
+                    return neon_first_match2(p + i, m0, m1);
+                }
+            }
+            break;
+        }
+        case CRG_CC_SPACE: {
+            uint8x16_t v09 = vdupq_n_u8(0x09u);
+            uint8x16_t v04 = vdupq_n_u8(4u);
+            uint8x16_t vsp = vdupq_n_u8(' ');
+            for (; i + 32 <= limit; i += 32) {
+                uint8x16_t l0 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + lit_off), vci), vlit);
+                uint8x16_t l1 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + 16 + lit_off), vci), vlit);
+                uint8x16_t vc0 = vld1q_u8(p + i + cc_off);
+                uint8x16_t vc1 = vld1q_u8(p + i + 16 + cc_off);
+                uint8x16_t c0 = vorrq_u8(vcleq_u8(vsubq_u8(vc0, v09), v04), vceqq_u8(vc0, vsp));
+                uint8x16_t c1 = vorrq_u8(vcleq_u8(vsubq_u8(vc1, v09), v04), vceqq_u8(vc1, vsp));
+                if (cl->allow_non_ascii) {
+                    c0 = vorrq_u8(c0, vcgeq_u8(vc0, vhi_bit));
+                    c1 = vorrq_u8(c1, vcgeq_u8(vc1, vhi_bit));
+                }
+                uint8x16_t m0 = vandq_u8(l0, c0);
+                uint8x16_t m1 = vandq_u8(l1, c1);
+                if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(m0, m1)) != 0)) {
+                    return neon_first_match2(p + i, m0, m1);
+                }
+            }
+            break;
+        }
+        case CRG_CC_WORD:
+        case CRG_CC_LUT: {
+            uint8x16_t vlo = vld1q_u8(cl->lo_lut);
+            uint8x16_t vhi = vld1q_u8(cl->hi_lut);
+            uint8x16_t nib = vdupq_n_u8(0x0Fu);
+            for (; i + 32 <= limit; i += 32) {
+                uint8x16_t l0 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + lit_off), vci), vlit);
+                uint8x16_t l1 = vceqq_u8(vorrq_u8(vld1q_u8(p + i + 16 + lit_off), vci), vlit);
+                uint8x16_t vc0 = vld1q_u8(p + i + cc_off);
+                uint8x16_t vc1 = vld1q_u8(p + i + 16 + cc_off);
+                uint8x16_t c0 = vtstq_u8(vqtbl1q_u8(vlo, vandq_u8(vc0, nib)),
+                                         vqtbl1q_u8(vhi, vshrq_n_u8(vc0, 4)));
+                uint8x16_t c1 = vtstq_u8(vqtbl1q_u8(vlo, vandq_u8(vc1, nib)),
+                                         vqtbl1q_u8(vhi, vshrq_n_u8(vc1, 4)));
+                if (cl->allow_non_ascii) {
+                    c0 = vorrq_u8(c0, vcgeq_u8(vc0, vhi_bit));
+                    c1 = vorrq_u8(c1, vcgeq_u8(vc1, vhi_bit));
+                }
+                uint8x16_t m0 = vandq_u8(l0, c0);
+                uint8x16_t m1 = vandq_u8(l1, c1);
+                if (CRG_UNLIKELY(vmaxvq_u8(vorrq_u8(m0, m1)) != 0)) {
+                    return neon_first_match2(p + i, m0, m1);
+                }
+            }
+            break;
+        }
+        }
+    }
+
+    return class_lit_scan_tail(cl, hay, i, limit);
+}
+
 static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, size_t len,
                                  size_t *out_start, size_t *out_end) {
     if (t->count == 0 || len < t->min_len) {
@@ -2394,20 +3643,143 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
     size_t i = 0;
 
     if (limit >= 16) {
-        uint8x16_t lo0 = vld1q_u8(t->lo_masks[0]);
-        uint8x16_t hi0 = vld1q_u8(t->hi_masks[0]);
+        uint8x16_t lo0_a = vld1q_u8(t->lo_masks[0]);
+        uint8x16_t hi0_a = vld1q_u8(t->hi_masks[0]);
         uint8x16_t nib = vdupq_n_u8(0x0Fu);
         uint8x16_t zero = vdupq_n_u8(0u);
 
-        if (t->fp_len == 2) {
+        if (t->fat) {
+            // 16-bucket Fat Teddy on NEON: 2 parallel vqtbl1q_u8 lookups per byte position
+            uint8x16_t lo0_b = vld1q_u8(t->lo_masks[0] + 16);
+            uint8x16_t hi0_b = vld1q_u8(t->hi_masks[0] + 16);
+            uint8x16_t lo1_a = (t->fp_len >= 2u) ? vld1q_u8(t->lo_masks[1]) : lo0_a;
+            uint8x16_t hi1_a = (t->fp_len >= 2u) ? vld1q_u8(t->hi_masks[1]) : hi0_a;
+            uint8x16_t lo1_b = (t->fp_len >= 2u) ? vld1q_u8(t->lo_masks[1] + 16) : lo0_b;
+            uint8x16_t hi1_b = (t->fp_len >= 2u) ? vld1q_u8(t->hi_masks[1] + 16) : hi0_b;
+            uint8x16_t lo2_a = (t->fp_len == 3u) ? vld1q_u8(t->lo_masks[2]) : lo0_a;
+            uint8x16_t hi2_a = (t->fp_len == 3u) ? vld1q_u8(t->hi_masks[2]) : hi0_a;
+            uint8x16_t lo2_b = (t->fp_len == 3u) ? vld1q_u8(t->lo_masks[2] + 16) : lo0_b;
+            uint8x16_t hi2_b = (t->fp_len == 3u) ? vld1q_u8(t->hi_masks[2] + 16) : hi0_b;
+
+            for (; i + 16 <= limit; i += 16) {
+                uint8x16_t v0 = vld1q_u8(p + i);
+                uint8x16_t v0_lo = vandq_u8(v0, nib);
+                uint8x16_t v0_hi = vshrq_n_u8(v0, 4);
+                uint8x16_t cand_a = vandq_u8(vqtbl1q_u8(lo0_a, v0_lo), vqtbl1q_u8(hi0_a, v0_hi));
+                uint8x16_t cand_b = vandq_u8(vqtbl1q_u8(lo0_b, v0_lo), vqtbl1q_u8(hi0_b, v0_hi));
+
+                if (t->fp_len >= 2u) {
+                    uint8x16_t v1 = vld1q_u8(p + i + 1);
+                    uint8x16_t v1_lo = vandq_u8(v1, nib);
+                    uint8x16_t v1_hi = vshrq_n_u8(v1, 4);
+                    cand_a = vandq_u8(
+                        cand_a, vandq_u8(vqtbl1q_u8(lo1_a, v1_lo), vqtbl1q_u8(hi1_a, v1_hi)));
+                    cand_b = vandq_u8(
+                        cand_b, vandq_u8(vqtbl1q_u8(lo1_b, v1_lo), vqtbl1q_u8(hi1_b, v1_hi)));
+                    if (t->fp_len == 3u) {
+                        uint8x16_t v2 = vld1q_u8(p + i + 2);
+                        uint8x16_t v2_lo = vandq_u8(v2, nib);
+                        uint8x16_t v2_hi = vshrq_n_u8(v2, 4);
+                        cand_a = vandq_u8(
+                            cand_a, vandq_u8(vqtbl1q_u8(lo2_a, v2_lo), vqtbl1q_u8(hi2_a, v2_hi)));
+                        cand_b = vandq_u8(
+                            cand_b, vandq_u8(vqtbl1q_u8(lo2_b, v2_lo), vqtbl1q_u8(hi2_b, v2_hi)));
+                    }
+                }
+
+                uint8x16_t any = vorrq_u8(cand_a, cand_b);
+                if (CRG_UNLIKELY(vmaxvq_u8(any) != 0)) {
+                    alignas(16) uint8_t lm_a[16];
+                    alignas(16) uint8_t lm_b[16];
+                    vst1q_u8(lm_a, cand_a);
+                    vst1q_u8(lm_b, cand_b);
+                    uint8x16_t nz_vec = vmvnq_u8(vceqq_u8(any, zero));
+#if CRG_NEON_FAST_SHRN_MASK
+                    uint64_t nz = neon_mask64(nz_vec) & 0x1111111111111111ULL;
+                    while (nz != 0) {
+                        size_t lane = neon_mask64_first(nz);
+                        nz &= nz - 1;
+                        uint16_t bm =
+                            (uint16_t)((unsigned)lm_a[lane] | ((unsigned)lm_b[lane] << 8));
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane, bm, out_start,
+                                                      out_end)) {
+                            return true;
+                        }
+                    }
+#else
+                    uint16_t nz = neon_movemask_u8(nz_vec);
+                    while (nz != 0) {
+                        size_t lane = (size_t)__builtin_ctz((unsigned)nz);
+                        nz &= (uint16_t)(nz - 1);
+                        uint16_t bm =
+                            (uint16_t)((unsigned)lm_a[lane] | ((unsigned)lm_b[lane] << 8));
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane, bm, out_start,
+                                                      out_end)) {
+                            return true;
+                        }
+                    }
+#endif
+                }
+            }
+            return teddy_scan_tail(t, haystack, len, i, limit, out_start, out_end);
+        }
+
+        // 8-bucket Slim Teddy on NEON (single-table path, 1-, 2-, or 3-byte fingerprint)
+        if (t->fp_len == 3u) {
+            uint8x16_t lo1 = vld1q_u8(t->lo_masks[1]);
+            uint8x16_t hi1 = vld1q_u8(t->hi_masks[1]);
+            uint8x16_t lo2 = vld1q_u8(t->lo_masks[2]);
+            uint8x16_t hi2 = vld1q_u8(t->hi_masks[2]);
+
+            for (; i + 16 <= limit; i += 16) {
+                uint8x16_t v0 = vld1q_u8(p + i);
+                uint8x16_t v1 = vld1q_u8(p + i + 1);
+                uint8x16_t v2 = vld1q_u8(p + i + 2);
+                uint8x16_t r0 = vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v0, nib)),
+                                         vqtbl1q_u8(hi0_a, vshrq_n_u8(v0, 4)));
+                uint8x16_t r1 = vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v1, nib)),
+                                         vqtbl1q_u8(hi1, vshrq_n_u8(v1, 4)));
+                uint8x16_t r2 = vandq_u8(vqtbl1q_u8(lo2, vandq_u8(v2, nib)),
+                                         vqtbl1q_u8(hi2, vshrq_n_u8(v2, 4)));
+                uint8x16_t cand = vandq_u8(vandq_u8(r0, r1), r2);
+                if (CRG_UNLIKELY(vmaxvq_u8(cand) != 0)) {
+                    alignas(16) uint8_t lane_masks[16];
+                    vst1q_u8(lane_masks, cand);
+                    uint8x16_t nz_vec = vmvnq_u8(vceqq_u8(cand, zero));
+#if CRG_NEON_FAST_SHRN_MASK
+                    uint64_t nz = neon_mask64(nz_vec) & 0x1111111111111111ULL;
+                    while (nz != 0) {
+                        size_t lane = neon_mask64_first(nz);
+                        nz &= nz - 1;
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane,
+                                                      (uint16_t)lane_masks[lane], out_start,
+                                                      out_end)) {
+                            return true;
+                        }
+                    }
+#else
+                    uint16_t nz = neon_movemask_u8(nz_vec);
+                    while (nz != 0) {
+                        size_t lane = (size_t)__builtin_ctz((unsigned)nz);
+                        nz &= (uint16_t)(nz - 1);
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane,
+                                                      (uint16_t)lane_masks[lane], out_start,
+                                                      out_end)) {
+                            return true;
+                        }
+                    }
+#endif
+                }
+            }
+        } else if (t->fp_len == 2u) {
             uint8x16_t lo1 = vld1q_u8(t->lo_masks[1]);
             uint8x16_t hi1 = vld1q_u8(t->hi_masks[1]);
 
             for (; i + 16 <= limit; i += 16) {
                 uint8x16_t v0 = vld1q_u8(p + i);
                 uint8x16_t v1 = vld1q_u8(p + i + 1);
-                uint8x16_t r0 = vandq_u8(vqtbl1q_u8(lo0, vandq_u8(v0, nib)),
-                                         vqtbl1q_u8(hi0, vshrq_n_u8(v0, 4)));
+                uint8x16_t r0 = vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v0, nib)),
+                                         vqtbl1q_u8(hi0_a, vshrq_n_u8(v0, 4)));
                 uint8x16_t r1 = vandq_u8(vqtbl1q_u8(lo1, vandq_u8(v1, nib)),
                                          vqtbl1q_u8(hi1, vshrq_n_u8(v1, 4)));
                 uint8x16_t cand = vandq_u8(r0, r1);
@@ -2420,8 +3792,9 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
                     while (nz != 0) {
                         size_t lane = neon_mask64_first(nz);
                         nz &= nz - 1;
-                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane, lane_masks[lane],
-                                                      out_start, out_end)) {
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane,
+                                                      (uint16_t)lane_masks[lane], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -2430,8 +3803,9 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
                     while (nz != 0) {
                         size_t lane = (size_t)__builtin_ctz((unsigned)nz);
                         nz &= (uint16_t)(nz - 1);
-                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane, lane_masks[lane],
-                                                      out_start, out_end)) {
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane,
+                                                      (uint16_t)lane_masks[lane], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -2441,8 +3815,8 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
         } else {
             for (; i + 16 <= limit; i += 16) {
                 uint8x16_t v0 = vld1q_u8(p + i);
-                uint8x16_t cand = vandq_u8(vqtbl1q_u8(lo0, vandq_u8(v0, nib)),
-                                           vqtbl1q_u8(hi0, vshrq_n_u8(v0, 4)));
+                uint8x16_t cand = vandq_u8(vqtbl1q_u8(lo0_a, vandq_u8(v0, nib)),
+                                           vqtbl1q_u8(hi0_a, vshrq_n_u8(v0, 4)));
                 if (CRG_UNLIKELY(vmaxvq_u8(cand) != 0)) {
                     alignas(16) uint8_t lane_masks[16];
                     vst1q_u8(lane_masks, cand);
@@ -2452,8 +3826,9 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
                     while (nz != 0) {
                         size_t lane = neon_mask64_first(nz);
                         nz &= nz - 1;
-                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane, lane_masks[lane],
-                                                      out_start, out_end)) {
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane,
+                                                      (uint16_t)lane_masks[lane], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -2462,8 +3837,9 @@ static bool simd_teddy_find_neon(const crg_teddy_t *t, const char *haystack, siz
                     while (nz != 0) {
                         size_t lane = (size_t)__builtin_ctz((unsigned)nz);
                         nz &= (uint16_t)(nz - 1);
-                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane, lane_masks[lane],
-                                                      out_start, out_end)) {
+                        if (teddy_verify_at_scalar_eq(t, haystack, len, i + lane,
+                                                      (uint16_t)lane_masks[lane], out_start,
+                                                      out_end)) {
                             return true;
                         }
                     }
@@ -2495,9 +3871,11 @@ typedef struct {
     const char *(*memchr_fn)(const char *, uint8_t, size_t);
     const char *(*memrchr_fn)(const char *, uint8_t, size_t);
     const char *(*memchr2_fn)(const char *, uint8_t, uint8_t, size_t);
+    const char *(*memchr_set_fn)(const char *, const uint8_t *, size_t, size_t);
     size_t (*count_nl_fn)(const char *, size_t);
     bool (*eq_ci_fn)(const char *, const char *, size_t);
     const char *(*find_lit_fn)(const crg_lit_finder_t *, const char *, size_t);
+    const char *(*find_class_lit_fn)(const crg_class_lit_t *, const char *, size_t);
     bool (*teddy_find_fn)(const crg_teddy_t *, const char *, size_t, size_t *, size_t *);
 } crg_arm64_simd_dispatch_t;
 
@@ -2505,9 +3883,11 @@ static crg_arm64_simd_dispatch_t g_arm64_simd_dispatch = {
     .memchr_fn = simd_memchr_neon,
     .memrchr_fn = simd_memrchr_neon,
     .memchr2_fn = simd_memchr2_neon,
+    .memchr_set_fn = simd_memchr_set_neon,
     .count_nl_fn = simd_count_nl_neon,
     .eq_ci_fn = simd_eq_ci_neon,
     .find_lit_fn = simd_find_lit_neon,
+    .find_class_lit_fn = simd_find_class_lit_neon,
     .teddy_find_fn = simd_teddy_find_neon,
 };
 
@@ -2516,9 +3896,11 @@ static __attribute__((constructor)) void simd_arm64_dispatch_ctor(void) {
         g_arm64_simd_dispatch.memchr_fn = simd_memchr_sve2;
         g_arm64_simd_dispatch.memrchr_fn = simd_memrchr_sve2;
         g_arm64_simd_dispatch.memchr2_fn = simd_memchr2_sve2;
+        g_arm64_simd_dispatch.memchr_set_fn = simd_memchr_set_sve2;
         g_arm64_simd_dispatch.count_nl_fn = simd_count_nl_sve2;
         g_arm64_simd_dispatch.eq_ci_fn = simd_eq_ci_sve2;
         g_arm64_simd_dispatch.find_lit_fn = simd_find_lit_sve2;
+        g_arm64_simd_dispatch.find_class_lit_fn = simd_find_class_lit_sve2;
         g_arm64_simd_dispatch.teddy_find_fn = simd_teddy_find_sve2;
     }
 }
@@ -2535,6 +3917,11 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
     return g_arm64_simd_dispatch.memchr2_fn(haystack, b1, b2, len);
 }
 
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    return g_arm64_simd_dispatch.memchr_set_fn(haystack, set, set_len, len);
+}
+
 size_t crg_simd_count_nl(const char *buf, size_t len) {
     return g_arm64_simd_dispatch.count_nl_fn(buf, len);
 }
@@ -2545,6 +3932,10 @@ bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
 
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
     return g_arm64_simd_dispatch.find_lit_fn(f, haystack, len);
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    return g_arm64_simd_dispatch.find_class_lit_fn(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
@@ -2566,6 +3957,11 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
     return simd_memchr2_sve2(haystack, b1, b2, len);
 }
 
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    return simd_memchr_set_sve2(haystack, set, set_len, len);
+}
+
 size_t crg_simd_count_nl(const char *buf, size_t len) {
     return simd_count_nl_sve2(buf, len);
 }
@@ -2576,6 +3972,10 @@ bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
 
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
     return simd_find_lit_sve2(f, haystack, len);
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    return simd_find_class_lit_sve2(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
@@ -2597,6 +3997,11 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
     return simd_memchr2_neon(haystack, b1, b2, len);
 }
 
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    return simd_memchr_set_neon(haystack, set, set_len, len);
+}
+
 size_t crg_simd_count_nl(const char *buf, size_t len) {
     return simd_count_nl_neon(buf, len);
 }
@@ -2607,6 +4012,10 @@ bool crg_simd_eq_ci(const char *a, const char *b, size_t len) {
 
 const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, size_t len) {
     return simd_find_lit_neon(f, haystack, len);
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    return simd_find_class_lit_neon(cl, haystack, len);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
@@ -2679,6 +4088,17 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
         i += vl;
     }
     return nullptr;
+}
+
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    if (set_len == 1) {
+        return crg_simd_memchr(haystack, set[0], len);
+    }
+    if (set_len == 2) {
+        return crg_simd_memchr2(haystack, set[0], set[1], len);
+    }
+    return memchr_set_scalar(haystack, set, set_len, len);
 }
 
 size_t crg_simd_count_nl(const char *buf, size_t len) {
@@ -2760,6 +4180,13 @@ const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, s
     return nullptr;
 }
 
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    return class_lit_scan_tail(cl, haystack, 0, len - 1);
+}
+
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,
                     size_t *out_end) {
     if (t->count == 0 || len < t->min_len) {
@@ -2803,6 +4230,11 @@ const char *crg_simd_memchr2(const char *haystack, uint8_t b1, uint8_t b2, size_
         }
     }
     return nullptr;
+}
+
+const char *crg_simd_memchr_set(const char *haystack, const uint8_t *set, size_t set_len,
+                                size_t len) {
+    return memchr_set_scalar(haystack, set, set_len, len);
 }
 
 size_t crg_simd_count_nl(const char *buf, size_t len) {
@@ -2866,6 +4298,13 @@ const char *crg_simd_find_lit(const crg_lit_finder_t *f, const char *haystack, s
         }
     }
     return nullptr;
+}
+
+const char *crg_simd_find_class_lit(const crg_class_lit_t *cl, const char *haystack, size_t len) {
+    if (len < 2) {
+        return nullptr;
+    }
+    return class_lit_scan_tail(cl, haystack, 0, len - 1);
 }
 
 bool crg_teddy_find(const crg_teddy_t *t, const char *haystack, size_t len, size_t *out_start,

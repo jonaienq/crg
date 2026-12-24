@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,9 +17,17 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#include <sys/sysctl.h>
+#endif
+
 constexpr size_t CRG_READ_INIT_CAP = 65536;                // 64 KiB zero-fstat fast read buffer
 constexpr size_t CRG_READ_MAX_PERSISTENT_CAP = 256 * 1024; // 256 KiB cap on persistent worker read_buf
 constexpr size_t CRG_MMAP_THRESHOLD = 256 * 1024;          // 256 KiB auto-mmap threshold
+constexpr size_t CRG_HUGE_FILE_THRESHOLD = 8 * 1024 * 1024; // 8 MiB parallel single-file threshold
+constexpr size_t CRG_HUGE_CHUNK_TARGET = 2 * 1024 * 1024;   // 2 MiB target chunk size
+constexpr uint32_t CRG_HUGE_MAX_THREADS = 16;               // max threads for parallel single-file
 constexpr size_t CRG_BINARY_CHECK_LEN = 8192;              // 8 KiB SIMD NUL scan prefix (fast skip)
 constexpr size_t CRG_BINARY_CHUNK_SIZE = 65536;            // 64 KiB chunk matching ripgrep buffer
 constexpr size_t CRG_STREAM_FLUSH_SIZE = 4 * 1024 * 1024;  // 4 MiB streaming threshold for pipes
@@ -31,8 +40,10 @@ bool crg_search_worker_init(crg_search_worker_t *sw, const crg_pattern_t *pat) {
     sw->read_buf = nullptr;
     sw->read_cap = 0;
     crg_buf_init(&sw->out_buf);
+    crg_buf_init(&sw->batch_out);
     crg_buf_init(&sw->repl_buf);
     sw->pat_scratch = (pat != nullptr) ? crg_pat_scratch_new(pat) : nullptr;
+    sw->use_batch_out = false;
     return true;
 }
 
@@ -41,10 +52,49 @@ void crg_search_worker_destroy(crg_search_worker_t *sw) {
     sw->read_buf = nullptr;
     sw->read_cap = 0;
     crg_buf_destroy(&sw->out_buf);
+    crg_buf_destroy(&sw->batch_out);
     crg_buf_destroy(&sw->repl_buf);
     if (sw->pat_scratch != nullptr) {
         crg_pat_scratch_free(sw->pat_scratch);
         sw->pat_scratch = nullptr;
+    }
+    sw->use_batch_out = false;
+}
+
+void crg_search_worker_flush(crg_search_worker_t *sw, crg_output_t *out) {
+    if (sw == nullptr || out == nullptr) {
+        return;
+    }
+    crg_output_flush_buf(out, &sw->batch_out, false);
+}
+
+CRG_INLINE void emit_path_line_batched(crg_search_worker_t *sw, const crg_config_t *cfg,
+                                       crg_output_t *out, const char *display_path,
+                                       size_t display_len) {
+    if (sw->use_batch_out) {
+        crg_fmt_path_line(&sw->batch_out, cfg, display_path, display_len);
+        if (CRG_UNLIKELY(sw->batch_out.len >= CRG_BATCH_OUT_THRESHOLD)) {
+            crg_output_flush_buf(out, &sw->batch_out, false);
+        }
+    } else {
+        crg_buf_reset(&sw->out_buf);
+        crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
+        crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+    }
+}
+
+CRG_INLINE void emit_count_line_batched(crg_search_worker_t *sw, const crg_config_t *cfg,
+                                        crg_output_t *out, const char *display_path,
+                                        size_t display_len, uint64_t count) {
+    if (sw->use_batch_out) {
+        crg_fmt_count_line(&sw->batch_out, cfg, display_path, display_len, count);
+        if (CRG_UNLIKELY(sw->batch_out.len >= CRG_BATCH_OUT_THRESHOLD)) {
+            crg_output_flush_buf(out, &sw->batch_out, false);
+        }
+    } else {
+        crg_buf_reset(&sw->out_buf);
+        crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, count);
+        crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
     }
 }
 
@@ -191,15 +241,11 @@ static bool handle_binary_buffer_from_start(const crg_config_t *cfg, const crg_p
                 atomic_fetch_add_explicit(&out->total_matches, total_matches, memory_order_relaxed);
             }
             if (!cfg->quiet) {
-                crg_buf_reset(&sw->out_buf);
                 uint64_t c = effective_count_matches ? total_matches : matched_lines;
-                crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, c);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_count_line_batched(sw, cfg, out, display_path, display_len, c);
             }
         } else if (cfg->include_zero && !cfg->quiet) {
-            crg_buf_reset(&sw->out_buf);
-            crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, 0);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_count_line_batched(sw, cfg, out, display_path, display_len, 0);
         }
         return true;
     }
@@ -226,9 +272,7 @@ static bool handle_binary_buffer_from_start(const crg_config_t *cfg, const crg_p
                 atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
             }
         } else if (cfg->files_with_matches) {
-            crg_buf_reset(&sw->out_buf);
-            crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_path_line_batched(sw, cfg, out, display_path, display_len);
         } else if (!cfg->files_without_match) {
             if (cfg->json_output) {
                 crg_buf_reset(&sw->out_buf);
@@ -249,9 +293,7 @@ static bool handle_binary_buffer_from_start(const crg_config_t *cfg, const crg_p
                 atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
             }
         } else {
-            crg_buf_reset(&sw->out_buf);
-            crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_path_line_batched(sw, cfg, out, display_path, display_len);
         }
     }
     return true;
@@ -639,16 +681,12 @@ static void finalize_search_result(const crg_config_t *cfg, const crg_pattern_t 
                 atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
             }
         } else if (cfg->files_with_matches) {
-            crg_buf_reset(&sw->out_buf);
-            crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_path_line_batched(sw, cfg, out, display_path, display_len);
         } else if (cfg->files_without_match) {
             // Matched -> suppress output
         } else if (cfg->count_only || effective_count_matches) {
-            crg_buf_reset(&sw->out_buf);
             uint64_t c = effective_count_matches ? total_matches : matched_lines;
-            crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, c);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_count_line_batched(sw, cfg, out, display_path, display_len, c);
         } else if (sw->out_buf.len > 0) {
             if (cfg->json_output) {
                 uint64_t bp = (uint64_t)sw->out_buf.len;
@@ -688,9 +726,7 @@ static void finalize_search_result(const crg_config_t *cfg, const crg_pattern_t 
                     atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
                 }
             } else if (cfg->files_with_matches) {
-                crg_buf_reset(&sw->out_buf);
-                crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_path_line_batched(sw, cfg, out, display_path, display_len);
             } else if (!cfg->files_without_match) {
                 if (cfg->json_output) {
                     crg_buf_reset(&sw->out_buf);
@@ -717,15 +753,11 @@ static void finalize_search_result(const crg_config_t *cfg, const crg_pattern_t 
                 atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
             }
         } else {
-            crg_buf_reset(&sw->out_buf);
-            crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_path_line_batched(sw, cfg, out, display_path, display_len);
         }
     } else if ((cfg->count_only || effective_count_matches) && cfg->include_zero &&
                !is_streaming_chunk && !cfg->quiet) {
-        crg_buf_reset(&sw->out_buf);
-        crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, 0);
-        crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+        emit_count_line_batched(sw, cfg, out, display_path, display_len, 0);
     } else if (cfg->passthru && sw->out_buf.len > 0 && !cfg->quiet) {
         crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, emit_heading);
     }
@@ -808,9 +840,7 @@ static void search_buffer_line_by_line(const crg_config_t *cfg, const crg_patter
             }
             if (cfg->files_with_matches && !track_stats) {
                 atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
-                crg_buf_reset(&sw->out_buf);
-                crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_path_line_batched(sw, cfg, out, display_path, display_len);
                 return;
             }
             if (cfg->files_without_match && !track_stats) {
@@ -1387,15 +1417,11 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                     atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
                 }
             } else {
-                crg_buf_reset(&sw->out_buf);
-                crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_path_line_batched(sw, cfg, out, display_path, display_len);
             }
         } else if ((cfg->count_only || effective_count_matches) && cfg->include_zero &&
                    !is_streaming_chunk && !cfg->quiet) {
-            crg_buf_reset(&sw->out_buf);
-            crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, 0);
-            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+            emit_count_line_batched(sw, cfg, out, display_path, display_len, 0);
         }
         return;
     }
@@ -1458,9 +1484,7 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                 if (cfg->quiet) {
                     atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
                 } else {
-                    crg_buf_reset(&sw->out_buf);
-                    crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-                    crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                    emit_path_line_batched(sw, cfg, out, display_path, display_len);
                 }
                 return;
             }
@@ -1545,9 +1569,7 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
             if (crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, search_len, 0, cfg->crlf, false,
                                          &sp)) {
                 atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
-                crg_buf_reset(&sw->out_buf);
-                crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_path_line_batched(sw, cfg, out, display_path, display_len);
             }
             return;
         }
@@ -1561,9 +1583,7 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
                 if (cfg->quiet) {
                     atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
                 } else {
-                    crg_buf_reset(&sw->out_buf);
-                    crg_fmt_path_line(&sw->out_buf, cfg, display_path, display_len);
-                    crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                    emit_path_line_batched(sw, cfg, out, display_path, display_len);
                 }
             }
             return;
@@ -1587,13 +1607,9 @@ static void search_buffer_impl(const crg_config_t *cfg, const crg_pattern_t *pat
             }
             if (count > 0) {
                 atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
-                crg_buf_reset(&sw->out_buf);
-                crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, count);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_count_line_batched(sw, cfg, out, display_path, display_len, count);
             } else if (cfg->include_zero && !is_streaming_chunk && !cfg->quiet) {
-                crg_buf_reset(&sw->out_buf);
-                crg_fmt_count_line(&sw->out_buf, cfg, display_path, display_len, 0);
-                crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+                emit_count_line_batched(sw, cfg, out, display_path, display_len, 0);
             }
             return;
         }
@@ -1858,6 +1874,679 @@ void crg_search_fd(const crg_config_t *cfg, const crg_pattern_t *pat, crg_output
 }
 
 // -----------------------------------------------------------------------------
+// Parallel single-huge-file search (>= 8 MiB explicit file)
+// -----------------------------------------------------------------------------
+
+typedef struct crg_huge_ctx crg_huge_ctx_t;
+
+typedef struct {
+    alignas(CRG_CACHE_LINE) size_t start;
+    size_t end;
+    uint64_t nl_count;
+    uint64_t base_line_no;
+    uint64_t matched_lines;
+    uint64_t total_matches;
+    crg_search_worker_t *sw;
+    crg_search_worker_t own_sw;
+    crg_huge_ctx_t *hctx;
+    uint32_t idx;
+} crg_huge_chunk_t;
+
+struct crg_huge_ctx {
+    const crg_config_t *cfg;
+    const crg_pattern_t *pat;
+    const char *buf;
+    const char *display_path;
+    size_t display_len;
+    uint32_t num_chunks;
+    bool need_line_no;
+    bool effective_count_matches;
+    bool emit_lines;
+    bool stop_on_first_match;
+    _Atomic uint8_t *ext_stop;
+    alignas(CRG_CACHE_LINE) _Atomic uint8_t local_stop;
+
+    pthread_mutex_t bar_mu;
+    pthread_cond_t bar_main_cv;
+    pthread_cond_t bar_workers_cv;
+    uint32_t phase1_done;
+    bool phase2_ready;
+
+    crg_huge_chunk_t chunks[CRG_HUGE_MAX_THREADS];
+};
+
+static bool can_parallel_huge_file(const crg_config_t *cfg, const crg_pattern_t *pat, size_t fsize,
+                                   bool is_explicit) {
+    return is_explicit && cfg->path_count == 1 && cfg->threads != 1 &&
+           fsize >= CRG_HUGE_FILE_THRESHOLD && cfg->mmap_mode != CRG_MMAP_NEVER &&
+           !cfg->multiline && !crg_pattern_is_multiline(pat) && !cfg->has_max_count &&
+           cfg->max_count == 0 && !cfg->stop_on_nonmatch && !cfg->null_data && !cfg->json_output &&
+           cfg->before_ctx == 0 && cfg->after_ctx == 0 && !cfg->files_without_match &&
+           !cfg->heading && cfg->binary_mode != CRG_BINARY_SEARCH;
+}
+
+static uint32_t huge_file_thread_count(const crg_config_t *cfg, size_t len) {
+    uint32_t max_t = CRG_HUGE_MAX_THREADS;
+    if (cfg->threads > 0) {
+        if (cfg->threads < max_t) {
+            max_t = cfg->threads;
+        }
+    } else {
+        long ncpu = 1;
+#if defined(__APPLE__)
+        int32_t logical_cpu = 0;
+        size_t sz = sizeof(logical_cpu);
+        if (sysctlbyname("hw.logicalcpu", &logical_cpu, &sz, nullptr, 0) == 0 && logical_cpu > 0) {
+            ncpu = (long)logical_cpu;
+        } else {
+            ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+        }
+#else
+        ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+        if (ncpu < 1) {
+            ncpu = 1;
+        }
+        if ((uint64_t)ncpu < (uint64_t)max_t) {
+            max_t = (uint32_t)ncpu;
+        }
+    }
+    if (max_t < 2) {
+        return 1;
+    }
+    size_t by_size = len / CRG_HUGE_CHUNK_TARGET;
+    if (by_size < 2) {
+        by_size = 2;
+    }
+    if (by_size > (size_t)max_t) {
+        by_size = (size_t)max_t;
+    }
+    return (uint32_t)by_size;
+}
+
+static void search_chunk_line_by_line(const crg_config_t *cfg, const crg_pattern_t *pat,
+                                      crg_search_worker_t *sw, const char *buf, size_t len,
+                                      const char *display_path, size_t display_len,
+                                      uint64_t base_line_no, uint64_t base_byte_off,
+                                      bool emit_lines, bool effective_count_matches,
+                                      bool track_stats, _Atomic uint8_t *local_stop,
+                                      uint64_t *out_matched_lines, uint64_t *out_total_matches) {
+    const bool need_all_spans = !cfg->invert_match &&
+                                (cfg->use_color || cfg->only_matching || cfg->vimgrep ||
+                                 effective_count_matches || track_stats);
+    crg_emit_state_t st = {
+        .emit_lines = emit_lines,
+        .emit_heading = false,
+        .heading_emitted = true,
+        .has_emitted_any = false,
+        .has_context = false,
+        .last_emitted_end = 0,
+        .after_pos = 0,
+        .after_line_no = base_line_no,
+        .pending_after = 0,
+        .base_byte_off = base_byte_off,
+        .display_path = display_path,
+        .display_len = display_len,
+        .repl_len = (cfg->replacement != nullptr) ? strlen(cfg->replacement) : 0,
+        .line_delim = '\n',
+    };
+
+    crg_buf_reset(&sw->out_buf);
+    uint64_t matched_lines = 0;
+    uint64_t total_matches = 0;
+    uint64_t cur_line_no = base_line_no;
+    size_t pos = 0;
+
+    while (pos < len) {
+        if (CRG_UNLIKELY(atomic_load_explicit(local_stop, memory_order_relaxed) != 0)) {
+            break;
+        }
+        const char *nl = crg_simd_memchr(buf + pos, '\n', len - pos);
+        size_t raw_end = (nl != nullptr) ? (size_t)(nl - buf) : len;
+        size_t next_pos = (nl != nullptr) ? (raw_end + 1) : len;
+        size_t raw_len = next_pos - pos;
+        size_t line_len = raw_end - pos;
+        if (line_len > 0 && buf[pos + line_len - 1] == '\r') {
+            line_len--;
+        }
+
+        crg_match_span_t first_sp = {0, 0};
+        bool pat_matched = crg_pattern_find_in_line_ex(pat, sw->pat_scratch, buf + pos, line_len, 0,
+                                                       cfg->crlf, false, &first_sp);
+        bool is_match = cfg->invert_match ? !pat_matched : pat_matched;
+
+        if (is_match) {
+            matched_lines++;
+
+            crg_match_span_t stack_spans[64];
+            crg_match_span_t *heap_spans = nullptr;
+            const crg_match_span_t *spans_ptr = nullptr;
+            size_t span_count = 0;
+
+            if (cfg->invert_match) {
+                total_matches++;
+            } else if (need_all_spans) {
+                span_count = collect_line_spans(pat, sw->pat_scratch, buf + pos, line_len,
+                                                cfg->crlf, first_sp, stack_spans, &heap_spans);
+                spans_ptr = (heap_spans != nullptr) ? heap_spans : stack_spans;
+                total_matches += span_count;
+            } else {
+                stack_spans[0] = first_sp;
+                spans_ptr = stack_spans;
+                span_count = 1;
+                total_matches++;
+            }
+
+            if (emit_lines) {
+                emit_matched_single_line(&st, sw, cfg, pat, cur_line_no, pos, buf + pos, raw_len,
+                                         line_len, spans_ptr, span_count);
+            }
+            free(heap_spans);
+        } else if (cfg->passthru && emit_lines) {
+            crg_fmt_context_line(&sw->out_buf, cfg, display_path, display_len, cur_line_no,
+                                 base_byte_off + (uint64_t)pos, buf + pos, line_len);
+        }
+
+        pos = next_pos;
+        cur_line_no++;
+    }
+
+    *out_matched_lines = matched_lines;
+    *out_total_matches = total_matches;
+}
+
+static void search_chunk_single_line(const crg_config_t *cfg, const crg_pattern_t *pat,
+                                     crg_search_worker_t *sw, const char *buf, size_t len,
+                                     const char *display_path, size_t display_len,
+                                     uint64_t base_line_no, uint64_t base_byte_off,
+                                     bool emit_lines, bool need_line_no,
+                                     bool effective_count_matches, bool track_stats,
+                                     _Atomic uint8_t *local_stop, uint64_t *out_matched_lines,
+                                     uint64_t *out_total_matches) {
+    const bool need_all_spans = cfg->use_color || cfg->only_matching || cfg->vimgrep ||
+                                effective_count_matches || track_stats;
+
+    crg_emit_state_t st = {
+        .emit_lines = emit_lines,
+        .emit_heading = false,
+        .heading_emitted = true,
+        .has_emitted_any = false,
+        .has_context = false,
+        .last_emitted_end = 0,
+        .after_pos = 0,
+        .after_line_no = base_line_no,
+        .pending_after = 0,
+        .base_byte_off = base_byte_off,
+        .display_path = display_path,
+        .display_len = display_len,
+        .repl_len = (cfg->replacement != nullptr) ? strlen(cfg->replacement) : 0,
+        .line_delim = '\n',
+    };
+
+    crg_buf_reset(&sw->out_buf);
+
+    size_t pos = 0;
+    size_t last_counted_pos = 0;
+    uint64_t cur_line_no = base_line_no;
+    uint64_t matched_lines = 0;
+    uint64_t total_matches = 0;
+    crg_match_span_t sp;
+
+    while (pos < len &&
+           crg_pattern_find_next_ex(pat, sw->pat_scratch, buf, len, pos, cfg->crlf, false, &sp)) {
+        if (CRG_UNLIKELY(atomic_load_explicit(local_stop, memory_order_relaxed) != 0)) {
+            break;
+        }
+
+        size_t line_start = last_counted_pos;
+        if (sp.start > last_counted_pos) {
+            const char *prev_nl =
+                crg_simd_memrchr(buf + last_counted_pos, '\n', sp.start - last_counted_pos);
+            if (prev_nl != nullptr) {
+                line_start = (size_t)(prev_nl - buf) + 1;
+            }
+        }
+
+        if (need_line_no && line_start > last_counted_pos) {
+            cur_line_no += crg_simd_count_nl(buf + last_counted_pos, line_start - last_counted_pos);
+        }
+        last_counted_pos = line_start;
+
+        const char *nl = crg_simd_memchr(buf + sp.end, '\n', len - sp.end);
+        size_t raw_end = (nl != nullptr) ? (size_t)(nl - buf) : len;
+        size_t next_pos = (nl != nullptr) ? (raw_end + 1) : len;
+        size_t raw_len = next_pos - line_start;
+        size_t line_len = raw_end - line_start;
+        if (line_len > 0 && buf[line_start + line_len - 1] == '\r') {
+            line_len--;
+        }
+
+        crg_match_span_t first_rel = {
+            .start = sp.start - line_start,
+            .end = sp.end - line_start,
+        };
+        if (first_rel.end > line_len) {
+            first_rel.end = line_len;
+        }
+        if (first_rel.start > first_rel.end) {
+            first_rel.start = first_rel.end;
+        }
+
+        crg_match_span_t stack_spans[64];
+        crg_match_span_t *heap_spans = nullptr;
+        const crg_match_span_t *spans_ptr = stack_spans;
+        size_t span_count = 1;
+
+        if (need_all_spans) {
+            span_count = collect_line_spans(pat, sw->pat_scratch, buf + line_start, line_len,
+                                            cfg->crlf, first_rel, stack_spans, &heap_spans);
+            spans_ptr = (heap_spans != nullptr) ? heap_spans : stack_spans;
+        } else {
+            stack_spans[0] = first_rel;
+        }
+
+        matched_lines++;
+        total_matches += span_count;
+
+        if (emit_lines) {
+            emit_matched_single_line(&st, sw, cfg, pat, cur_line_no, line_start, buf + line_start,
+                                     raw_len, line_len, spans_ptr, span_count);
+        }
+
+        free(heap_spans);
+
+        cur_line_no++;
+        last_counted_pos = next_pos;
+        pos = next_pos;
+    }
+
+    *out_matched_lines = matched_lines;
+    *out_total_matches = total_matches;
+}
+
+static void huge_chunk_phase2(crg_huge_chunk_t *c) {
+    crg_huge_ctx_t *hctx = c->hctx;
+    const crg_config_t *cfg = hctx->cfg;
+    const crg_pattern_t *pat = hctx->pat;
+    const char *cbuf = hctx->buf + c->start;
+    size_t clen = c->end - c->start;
+
+    if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) != 0 ||
+                     atomic_load_explicit(hctx->ext_stop, memory_order_relaxed) != 0)) {
+        return;
+    }
+
+    if (hctx->stop_on_first_match) {
+        if (cfg->invert_match) {
+            size_t pos = 0;
+            while (pos < clen) {
+                if (CRG_UNLIKELY(atomic_load_explicit(&hctx->local_stop, memory_order_relaxed) !=
+                                 0)) {
+                    return;
+                }
+                const char *nl = crg_simd_memchr(cbuf + pos, '\n', clen - pos);
+                size_t raw_end = (nl != nullptr) ? (size_t)(nl - cbuf) : clen;
+                size_t next_pos = (nl != nullptr) ? (raw_end + 1) : clen;
+                size_t line_len = raw_end - pos;
+                if (line_len > 0 && cbuf[pos + line_len - 1] == '\r') {
+                    line_len--;
+                }
+                crg_match_span_t sp;
+                if (!crg_pattern_find_in_line_ex(pat, c->sw->pat_scratch, cbuf + pos, line_len, 0,
+                                                 cfg->crlf, false, &sp)) {
+                    c->matched_lines = 1;
+                    c->total_matches = 1;
+                    atomic_store_explicit(&hctx->local_stop, 1, memory_order_relaxed);
+                    return;
+                }
+                pos = next_pos;
+            }
+        } else {
+            crg_match_span_t sp;
+            if (crg_pattern_find_next_ex(pat, c->sw->pat_scratch, cbuf, clen, 0, cfg->crlf, false,
+                                         &sp)) {
+                c->matched_lines = 1;
+                c->total_matches = 1;
+                atomic_store_explicit(&hctx->local_stop, 1, memory_order_relaxed);
+            }
+        }
+        return;
+    }
+
+    if (cfg->count_only && !hctx->effective_count_matches && !cfg->invert_match && !cfg->stats) {
+        uint64_t count = 0;
+        size_t pos = 0;
+        crg_match_span_t sp;
+        while (pos < clen &&
+               crg_pattern_find_next_ex(pat, c->sw->pat_scratch, cbuf, clen, pos, cfg->crlf, false,
+                                        &sp)) {
+            count++;
+            const char *nl = crg_simd_memchr(cbuf + sp.end, '\n', clen - sp.end);
+            if (nl == nullptr) {
+                break;
+            }
+            pos = (size_t)(nl - cbuf) + 1;
+        }
+        c->matched_lines = count;
+        c->total_matches = count;
+        return;
+    }
+
+    if (cfg->invert_match || cfg->passthru) {
+        search_chunk_line_by_line(cfg, pat, c->sw, cbuf, clen, hctx->display_path,
+                                  hctx->display_len, c->base_line_no, (uint64_t)c->start,
+                                  hctx->emit_lines, hctx->effective_count_matches, cfg->stats,
+                                  &hctx->local_stop, &c->matched_lines, &c->total_matches);
+        return;
+    }
+
+    search_chunk_single_line(cfg, pat, c->sw, cbuf, clen, hctx->display_path, hctx->display_len,
+                             c->base_line_no, (uint64_t)c->start, hctx->emit_lines,
+                             hctx->need_line_no, hctx->effective_count_matches, cfg->stats,
+                             &hctx->local_stop, &c->matched_lines, &c->total_matches);
+}
+
+static void *huge_worker_thread(void *arg) {
+    crg_huge_chunk_t *c = (crg_huge_chunk_t *)arg;
+    crg_huge_ctx_t *hctx = c->hctx;
+
+#if defined(__APPLE__)
+    (void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+
+    if (hctx->need_line_no) {
+        if (c->idx + 1u < hctx->num_chunks) {
+            c->nl_count = crg_simd_count_nl(hctx->buf + c->start, c->end - c->start);
+        }
+        pthread_mutex_lock(&hctx->bar_mu);
+        hctx->phase1_done++;
+        if (hctx->phase1_done == hctx->num_chunks - 1u) {
+            pthread_cond_signal(&hctx->bar_main_cv);
+        }
+        while (!hctx->phase2_ready) {
+            pthread_cond_wait(&hctx->bar_workers_cv, &hctx->bar_mu);
+        }
+        pthread_mutex_unlock(&hctx->bar_mu);
+    }
+
+    huge_chunk_phase2(c);
+    return nullptr;
+}
+
+static bool search_huge_file_parallel(const crg_config_t *cfg, const crg_pattern_t *pat,
+                                      crg_output_t *out, crg_search_worker_t *sw, int fd,
+                                      size_t fsize, const char *display_path, size_t display_len,
+                                      bool is_explicit, _Atomic uint8_t *stop_flag) {
+    void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (CRG_UNLIKELY(mapped == MAP_FAILED)) {
+        return false;
+    }
+
+#if defined(__APPLE__)
+    (void)madvise(mapped, fsize, MADV_WILLNEED);
+#elif defined(__linux__)
+    (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
+#ifdef MADV_HUGEPAGE
+    (void)madvise(mapped, fsize, MADV_HUGEPAGE);
+#endif
+#else
+    (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
+#endif
+    close(fd);
+
+    if (CRG_UNLIKELY(cfg->binary_mode != CRG_BINARY_TEXT && crg_pattern_may_match_nul(pat))) {
+        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
+                          is_explicit, stop_flag);
+        munmap(mapped, fsize);
+        return true;
+    }
+
+    const char *search_buf = (const char *)mapped;
+    size_t search_len = fsize;
+    if (search_len >= 3 && (unsigned char)search_buf[0] == 0xEFu &&
+        (unsigned char)search_buf[1] == 0xBBu && (unsigned char)search_buf[2] == 0xBFu) {
+        search_buf += 3;
+        search_len -= 3;
+    }
+
+    // 8 KiB binary NUL check (unless -a / --text)
+    if (cfg->binary_mode != CRG_BINARY_TEXT) {
+        size_t fast_chk = (search_len < CRG_BINARY_CHECK_LEN) ? search_len : CRG_BINARY_CHECK_LEN;
+        if (CRG_UNLIKELY(crg_simd_memchr(search_buf, 0, fast_chk) != nullptr)) {
+            crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path,
+                              display_len, is_explicit, stop_flag);
+            munmap(mapped, fsize);
+            return true;
+        }
+    }
+
+    uint32_t want_n = huge_file_thread_count(cfg, search_len);
+    if (want_n < 2) {
+        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
+                          is_explicit, stop_flag);
+        munmap(mapped, fsize);
+        return true;
+    }
+
+    size_t starts[CRG_HUGE_MAX_THREADS];
+    size_t ends[CRG_HUGE_MAX_THREADS];
+    uint32_t actual_n = 0;
+    size_t cur_start = 0;
+
+    for (uint32_t i = 0; i < want_n && cur_start < search_len; ++i) {
+        size_t c_end = search_len;
+        if (i + 1u < want_n) {
+            size_t target =
+                (search_len / want_n) * (i + 1u) + ((search_len % want_n) * (i + 1u)) / want_n;
+            if (target < cur_start) {
+                target = cur_start;
+            }
+            if (target < search_len) {
+                const char *nl = crg_simd_memchr(search_buf + target, '\n', search_len - target);
+                c_end = (nl != nullptr) ? ((size_t)(nl - search_buf) + 1) : search_len;
+            } else {
+                c_end = search_len;
+            }
+        }
+        if (c_end > cur_start) {
+            starts[actual_n] = cur_start;
+            ends[actual_n] = c_end;
+            actual_n++;
+            cur_start = c_end;
+        }
+    }
+
+    if (actual_n < 2) {
+        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
+                          is_explicit, stop_flag);
+        munmap(mapped, fsize);
+        return true;
+    }
+
+    crg_huge_ctx_t *hctx = nullptr;
+    if (posix_memalign((void **)&hctx, CRG_CACHE_LINE, sizeof(crg_huge_ctx_t)) != 0 ||
+        hctx == nullptr) {
+        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
+                          is_explicit, stop_flag);
+        munmap(mapped, fsize);
+        return true;
+    }
+    memset(hctx, 0, sizeof(*hctx));
+
+    bool effective_count_matches = cfg->count_matches || (cfg->count_only && cfg->only_matching);
+    bool emit_lines = !cfg->quiet && !cfg->files_with_matches && !cfg->count_only &&
+                      !effective_count_matches;
+    bool need_line_no = emit_lines && (cfg->show_line_number || cfg->vimgrep);
+    bool stop_on_first = (cfg->quiet || cfg->files_with_matches) && !cfg->stats;
+
+    hctx->cfg = cfg;
+    hctx->pat = pat;
+    hctx->buf = search_buf;
+    hctx->display_path = display_path;
+    hctx->display_len = display_len;
+    hctx->num_chunks = actual_n;
+    hctx->need_line_no = need_line_no;
+    hctx->effective_count_matches = effective_count_matches;
+    hctx->emit_lines = emit_lines;
+    hctx->stop_on_first_match = stop_on_first;
+    hctx->ext_stop = stop_flag;
+    atomic_init(&hctx->local_stop, 0);
+    pthread_mutex_init(&hctx->bar_mu, nullptr);
+    pthread_cond_init(&hctx->bar_main_cv, nullptr);
+    pthread_cond_init(&hctx->bar_workers_cv, nullptr);
+
+    hctx->chunks[0].start = starts[0];
+    hctx->chunks[0].end = ends[0];
+    hctx->chunks[0].base_line_no = 1;
+    hctx->chunks[0].sw = sw;
+    hctx->chunks[0].hctx = hctx;
+    hctx->chunks[0].idx = 0;
+
+    for (uint32_t i = 1; i < actual_n; ++i) {
+        hctx->chunks[i].start = starts[i];
+        hctx->chunks[i].end = ends[i];
+        hctx->chunks[i].base_line_no = 1;
+        (void)crg_search_worker_init(&hctx->chunks[i].own_sw, pat);
+        hctx->chunks[i].sw = &hctx->chunks[i].own_sw;
+        hctx->chunks[i].hctx = hctx;
+        hctx->chunks[i].idx = i;
+    }
+
+    pthread_t tids[CRG_HUGE_MAX_THREADS];
+    uint32_t spawned = 0;
+#if defined(__APPLE__)
+    pthread_attr_t attr;
+    bool has_attr = (pthread_attr_init(&attr) == 0);
+    if (has_attr) {
+        (void)pthread_attr_set_qos_class_np(&attr, QOS_CLASS_USER_INTERACTIVE, 0);
+    }
+    const pthread_attr_t *attr_ptr = has_attr ? &attr : nullptr;
+#else
+    const pthread_attr_t *attr_ptr = nullptr;
+#endif
+
+    for (uint32_t i = 1; i < actual_n; ++i) {
+        if (pthread_create(&tids[i], attr_ptr, huge_worker_thread, &hctx->chunks[i]) != 0) {
+            break;
+        }
+        spawned++;
+    }
+#if defined(__APPLE__)
+    if (has_attr) {
+        pthread_attr_destroy(&attr);
+    }
+#endif
+
+    if (CRG_UNLIKELY(spawned < actual_n - 1u)) {
+        // Abort parallel run cleanly and fall back to single-threaded search
+        atomic_store_explicit(&hctx->local_stop, 1, memory_order_relaxed);
+        if (need_line_no) {
+            pthread_mutex_lock(&hctx->bar_mu);
+            hctx->phase2_ready = true;
+            pthread_cond_broadcast(&hctx->bar_workers_cv);
+            pthread_mutex_unlock(&hctx->bar_mu);
+        }
+        for (uint32_t i = 1; i <= spawned; ++i) {
+            pthread_join(tids[i], nullptr);
+        }
+        for (uint32_t i = 1; i < actual_n; ++i) {
+            crg_search_worker_destroy(&hctx->chunks[i].own_sw);
+        }
+        pthread_cond_destroy(&hctx->bar_workers_cv);
+        pthread_cond_destroy(&hctx->bar_main_cv);
+        pthread_mutex_destroy(&hctx->bar_mu);
+        free(hctx);
+        crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path, display_len,
+                          is_explicit, stop_flag);
+        munmap(mapped, fsize);
+        return true;
+    }
+
+    // Main thread executes chunk 0 (Phase 1 newline count + prefix sum + Phase 2 search)
+    if (need_line_no) {
+        hctx->chunks[0].nl_count =
+            crg_simd_count_nl(search_buf + starts[0], ends[0] - starts[0]);
+        pthread_mutex_lock(&hctx->bar_mu);
+        while (hctx->phase1_done < actual_n - 1u) {
+            pthread_cond_wait(&hctx->bar_main_cv, &hctx->bar_mu);
+        }
+        uint64_t lno = 1;
+        for (uint32_t i = 0; i < actual_n; ++i) {
+            hctx->chunks[i].base_line_no = lno;
+            lno += hctx->chunks[i].nl_count;
+        }
+        hctx->phase2_ready = true;
+        pthread_cond_broadcast(&hctx->bar_workers_cv);
+        pthread_mutex_unlock(&hctx->bar_mu);
+    }
+
+    huge_chunk_phase2(&hctx->chunks[0]);
+
+    for (uint32_t i = 1; i < actual_n; ++i) {
+        pthread_join(tids[i], nullptr);
+    }
+
+    // Aggregate results in exact sequential chunk order
+    uint64_t total_matched_lines = 0;
+    uint64_t total_matches = 0;
+    for (uint32_t i = 0; i < actual_n; ++i) {
+        total_matched_lines += hctx->chunks[i].matched_lines;
+        total_matches += hctx->chunks[i].total_matches;
+    }
+
+    if (cfg->stats) {
+        atomic_fetch_add_explicit(&out->searched_files, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&out->searched_bytes, (uint64_t)search_len, memory_order_relaxed);
+    }
+
+    if (total_matched_lines > 0) {
+        atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
+        if (cfg->stats) {
+            atomic_fetch_add_explicit(&out->matched_files, 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&out->matched_lines, total_matched_lines,
+                                      memory_order_relaxed);
+            atomic_fetch_add_explicit(&out->total_matches, total_matches, memory_order_relaxed);
+        }
+        if (cfg->quiet) {
+            if (!cfg->stats) {
+                atomic_store_explicit(stop_flag, 1, memory_order_relaxed);
+            }
+        } else if (cfg->files_with_matches) {
+            emit_path_line_batched(sw, cfg, out, display_path, display_len);
+        } else if (cfg->count_only || effective_count_matches) {
+            uint64_t cval = effective_count_matches ? total_matches : total_matched_lines;
+            emit_count_line_batched(sw, cfg, out, display_path, display_len, cval);
+        } else {
+            for (uint32_t i = 0; i < actual_n; ++i) {
+                crg_buf_t *ob = &hctx->chunks[i].sw->out_buf;
+                if (ob->len > 0) {
+                    crg_output_flush_file(out, ob->data, ob->len, false);
+                }
+            }
+        }
+    } else if ((cfg->count_only || effective_count_matches) && cfg->include_zero && !cfg->quiet) {
+        emit_count_line_batched(sw, cfg, out, display_path, display_len, 0);
+    } else if (cfg->passthru && !cfg->quiet) {
+        for (uint32_t i = 0; i < actual_n; ++i) {
+            crg_buf_t *ob = &hctx->chunks[i].sw->out_buf;
+            if (ob->len > 0) {
+                crg_output_flush_file(out, ob->data, ob->len, false);
+            }
+        }
+    }
+
+    for (uint32_t i = 1; i < actual_n; ++i) {
+        crg_search_worker_destroy(&hctx->chunks[i].own_sw);
+    }
+    pthread_cond_destroy(&hctx->bar_workers_cv);
+    pthread_cond_destroy(&hctx->bar_main_cv);
+    pthread_mutex_destroy(&hctx->bar_mu);
+    free(hctx);
+    munmap(mapped, fsize);
+    return true;
+}
+
+// -----------------------------------------------------------------------------
 // Zero-fstat small-file fast path + adaptive mmap/read (crg_search_file_at)
 // -----------------------------------------------------------------------------
 
@@ -1872,16 +2561,28 @@ static int open_file_fast(int dirfd, const char *name) {
     return openat(dirfd, name, flags);
 }
 
-void crg_search_file_at(const crg_config_t *cfg, const crg_pattern_t *pat, crg_output_t *out,
-                        crg_search_worker_t *sw, int dirfd, const char *open_name,
-                        const char *display_path, size_t display_len, bool is_explicit,
-                        _Atomic uint8_t *stop_flag) {
+void crg_search_file_at_sized(const crg_config_t *cfg, const crg_pattern_t *pat, crg_output_t *out,
+                              crg_search_worker_t *sw, int dirfd, const char *open_name,
+                              const char *display_path, size_t display_len, bool is_explicit,
+                              uint64_t known_size, bool has_known_size,
+                              _Atomic uint8_t *stop_flag) {
     if (CRG_UNLIKELY(atomic_load_explicit(stop_flag, memory_order_relaxed) != 0)) {
         return;
     }
 
     if (CRG_UNLIKELY(cfg->has_max_count && cfg->max_count == 0)) {
         return;
+    }
+
+    if (has_known_size) {
+        if (cfg->max_filesize > 0 && known_size > cfg->max_filesize) {
+            return;
+        }
+        if (known_size == 0) {
+            crg_search_buffer(cfg, pat, out, sw, "", 0, display_path, display_len, is_explicit,
+                              stop_flag);
+            return;
+        }
     }
 
     int fd = open_file_fast(dirfd, open_name);
@@ -1898,7 +2599,12 @@ void crg_search_file_at(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
     size_t already_read = 0;
 
     // Fast path: zero fstat() for ~95% of source files (< 64 KiB)
-    if (CRG_LIKELY(cfg->max_filesize == 0 && cfg->mmap_mode != CRG_MMAP_ALWAYS)) {
+    bool try_small_fast_read =
+        (cfg->mmap_mode != CRG_MMAP_ALWAYS) &&
+        ((!has_known_size && cfg->max_filesize == 0) ||
+         (has_known_size && known_size < CRG_READ_INIT_CAP));
+
+    if (CRG_LIKELY(try_small_fast_read)) {
         if (CRG_UNLIKELY(!ensure_read_buf(sw, CRG_READ_INIT_CAP, 0))) {
             close(fd);
             return;
@@ -1939,54 +2645,74 @@ void crg_search_file_at(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
         }
     }
 
-    // Large file (>= 64 KiB), --max-filesize set, or --mmap forced: fstat once
-    struct stat st;
-    if (CRG_UNLIKELY(fstat(fd, &st) != 0)) {
-        int saved = errno;
-        close(fd);
-        if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
-            fprintf(stderr, "crg: %s: %s\n", display_path, strerror(saved));
+    uint64_t fsize_u64 = 0;
+    if (has_known_size) {
+        fsize_u64 = known_size;
+    } else {
+        // Large file (>= 64 KiB), --max-filesize set, or --mmap forced: fstat once
+        struct stat st;
+        if (CRG_UNLIKELY(fstat(fd, &st) != 0)) {
+            int saved = errno;
+            close(fd);
+            if (!cfg->no_messages && (is_explicit || cfg->show_errors)) {
+                fprintf(stderr, "crg: %s: %s\n", display_path, strerror(saved));
+            }
+            if (is_explicit) {
+                atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+            }
+            return;
         }
-        if (is_explicit) {
-            atomic_store_explicit(&out->had_error, 1, memory_order_relaxed);
+
+        if (CRG_UNLIKELY(!S_ISREG(st.st_mode))) {
+            if (is_explicit && (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode))) {
+                search_fd_with_prefix(cfg, pat, out, sw, fd, already_read, display_path,
+                                      display_len, is_explicit, stop_flag);
+            }
+            close(fd);
+            return;
         }
-        return;
-    }
 
-    if (CRG_UNLIKELY(!S_ISREG(st.st_mode))) {
-        if (is_explicit && (S_ISFIFO(st.st_mode) || S_ISCHR(st.st_mode))) {
-            search_fd_with_prefix(cfg, pat, out, sw, fd, already_read, display_path, display_len,
-                                  is_explicit, stop_flag);
+        if (st.st_size < 0) {
+            close(fd);
+            return;
         }
-        close(fd);
-        return;
-    }
 
-    if (st.st_size < 0) {
-        close(fd);
-        return;
-    }
+        fsize_u64 = (uint64_t)st.st_size;
+        if (cfg->max_filesize > 0 && fsize_u64 > cfg->max_filesize) {
+            close(fd);
+            return;
+        }
 
-    uint64_t fsize_u64 = (uint64_t)st.st_size;
-    if (cfg->max_filesize > 0 && fsize_u64 > cfg->max_filesize) {
-        close(fd);
-        return;
-    }
-
-    if (fsize_u64 == 0) {
-        close(fd);
-        crg_search_buffer(cfg, pat, out, sw, "", 0, display_path, display_len, is_explicit,
-                          stop_flag);
-        return;
+        if (fsize_u64 == 0) {
+            close(fd);
+            crg_search_buffer(cfg, pat, out, sw, "", 0, display_path, display_len, is_explicit,
+                              stop_flag);
+            return;
+        }
     }
 
     size_t fsize = (size_t)fsize_u64;
+
+    // Parallel single-huge-file search (>= 8 MiB explicit single file)
+    if (CRG_UNLIKELY(can_parallel_huge_file(cfg, pat, fsize, is_explicit))) {
+        if (search_huge_file_parallel(cfg, pat, out, sw, fd, fsize, display_path, display_len,
+                                      is_explicit, stop_flag)) {
+            return;
+        }
+        // Fall through to read path on mmap failure
+    }
+
     bool want_mmap = (cfg->mmap_mode != CRG_MMAP_NEVER) &&
                      (fsize >= CRG_MMAP_THRESHOLD || cfg->mmap_mode == CRG_MMAP_ALWAYS);
     if (want_mmap) {
         void *mapped = mmap(nullptr, fsize, PROT_READ, MAP_PRIVATE, fd, 0);
         if (CRG_LIKELY(mapped != MAP_FAILED)) {
             (void)madvise(mapped, fsize, MADV_SEQUENTIAL);
+#if defined(__linux__) && defined(MADV_HUGEPAGE)
+            if (fsize >= 2 * 1024 * 1024) {
+                (void)madvise(mapped, fsize, MADV_HUGEPAGE);
+            }
+#endif
             close(fd);
             crg_search_buffer(cfg, pat, out, sw, (const char *)mapped, fsize, display_path,
                               display_len, is_explicit, stop_flag);
@@ -1996,8 +2722,39 @@ void crg_search_file_at(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
         // Fall through to read path on mmap failure
     }
 
+    // If we skipped the initial 64 KiB read (e.g. has_known_size >= 64 KiB), still do an early
+    // 8 KiB binary check before allocating a large temporary buffer on implicit files!
+    if (already_read == 0 && fsize > CRG_READ_MAX_PERSISTENT_CAP &&
+        cfg->binary_mode == CRG_BINARY_AUTO && !is_explicit && !cfg->null_data) {
+        if (CRG_LIKELY(ensure_read_buf(sw, CRG_READ_INIT_CAP, 0))) {
+            ssize_t n;
+            do {
+                n = read(fd, sw->read_buf, CRG_READ_INIT_CAP);
+            } while (n < 0 && errno == EINTR);
+            if (n < 0) {
+                int saved = errno;
+                close(fd);
+                if (!cfg->no_messages && cfg->show_errors && saved != EISDIR) {
+                    fprintf(stderr, "crg: %s: %s\n", display_path, strerror(saved));
+                }
+                return;
+            }
+            if ((size_t)n < CRG_READ_INIT_CAP) {
+                close(fd);
+                crg_search_buffer(cfg, pat, out, sw, sw->read_buf, (size_t)n, display_path,
+                                  display_len, is_explicit, stop_flag);
+                return;
+            }
+            already_read = (size_t)n;
+            if (CRG_UNLIKELY(crg_simd_memchr(sw->read_buf, 0, CRG_BINARY_CHECK_LEN) != nullptr)) {
+                close(fd);
+                return;
+            }
+        }
+    }
+
     // Keep persistent sw->read_buf bounded at CRG_READ_MAX_PERSISTENT_CAP (256 KiB):
-    // use a temporary malloc+free buffer for files > 256 KiB (e.g. under --no-mmap).
+    // use a temporary malloc+free buffer for files > 256 KiB (e.g. macOS 256 KiB..4 MiB / --no-mmap).
     size_t target_cap = (fsize > already_read) ? fsize : already_read;
     if (target_cap > CRG_READ_MAX_PERSISTENT_CAP) {
         size_t tmp_cap = target_cap;
@@ -2105,4 +2862,12 @@ void crg_search_file_at(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
         sw->read_buf = nullptr;
         sw->read_cap = 0;
     }
+}
+
+void crg_search_file_at(const crg_config_t *cfg, const crg_pattern_t *pat, crg_output_t *out,
+                        crg_search_worker_t *sw, int dirfd, const char *open_name,
+                        const char *display_path, size_t display_len, bool is_explicit,
+                        _Atomic uint8_t *stop_flag) {
+    crg_search_file_at_sized(cfg, pat, out, sw, dirfd, open_name, display_path, display_len,
+                             is_explicit, 0, false, stop_flag);
 }

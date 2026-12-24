@@ -49,6 +49,9 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
 void crg_pattern_destroy(crg_pattern_t *p);
 
 crg_pat_kind_t crg_pattern_kind(const crg_pattern_t *p);
+size_t crg_pattern_min_len(const crg_pattern_t *p);
+bool crg_pattern_uses_glushkov(const crg_pattern_t *p);
+bool crg_pattern_uses_class_lit(const crg_pattern_t *p);
 bool crg_pattern_is_multiline(const crg_pattern_t *p);
 bool crg_pattern_has_word_or_line(const crg_pattern_t *p);
 bool crg_pattern_may_match_nul(const crg_pattern_t *p);

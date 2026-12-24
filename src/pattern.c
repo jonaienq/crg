@@ -193,6 +193,7 @@ typedef struct {
 typedef struct {
     crg_aho_state_t *states;
     uint32_t state_count;
+    size_t min_pat_len;
     size_t max_pat_len;
     bool case_insensitive;
 } crg_aho_t;
@@ -208,10 +209,14 @@ static bool aho_build(crg_aho_t *ac, const char *const *pats, const size_t *lens
     ac->case_insensitive = ci;
 
     size_t max_states = 1;
+    size_t min_len = SIZE_MAX;
     size_t max_len = 0;
     for (size_t i = 0; i < count; ++i) {
         if (ckd_add(&max_states, max_states, lens[i])) {
             return false;
+        }
+        if (lens[i] < min_len) {
+            min_len = lens[i];
         }
         if (lens[i] > max_len) {
             max_len = lens[i];
@@ -293,9 +298,41 @@ static bool aho_build(crg_aho_t *ac, const char *const *pats, const size_t *lens
 
     ac->states = states;
     ac->state_count = state_count;
+    ac->min_pat_len = (min_len == SIZE_MAX) ? 0 : min_len;
     ac->max_pat_len = max_len;
     return true;
 }
+
+/* ============================================================================
+ * 64-Bit Glushkov / Shift-And Bit-Parallel NFA (Zero-dlopen ASCII fast path)
+ * ============================================================================ */
+constexpr size_t CRG_GLUSHKOV_MAX_POS = 63;
+
+typedef struct {
+    alignas(64) uint64_t char_mask[256]; // bit k set iff byte c matches symbol position k
+    uint64_t follow[64];                 // bit j set iff position j can follow position k
+    uint64_t first_pos;                  // bitmask of valid initial positions
+    uint64_t last_pos;                   // bitmask of valid accepting positions
+    uint64_t shift_next_mask;            // positions k where follow[k] includes k + 1
+    uint64_t shift_self_mask;            // positions k where follow[k] includes k
+    uint8_t num_pos;                     // 1..63
+    size_t min_len;                      // exact minimum match length (>= 1)
+    bool is_shift_and;                   // true iff follow[k] is a subset of {k, k+1} for all k
+    bool anchor_start;                   // leading '^' or -x
+    bool anchor_end;                     // trailing '$' or -x
+    bool anchor_wb_start;                // leading '\b'
+    bool anchor_wb_end;                  // trailing '\b'
+    bool word_regexp;                    // -w: !left_word && !right_word
+    bool has_captures;                   // pattern contains capturing '(...)'
+    bool has_dot;                        // pattern contains '.' (CRLF '\r' sensitivity)
+} crg_glushkov_t;
+
+typedef enum : uint8_t {
+    CRG_PF_NONE = 0,
+    CRG_PF_LIT = 1,
+    CRG_PF_TEDDY = 2,
+    CRG_PF_CLASS_LIT = 3,
+} crg_prefilter_kind_t;
 
 /* ============================================================================
  * Pattern & Scratch Structures
@@ -305,24 +342,28 @@ struct crg_pat_scratch {
     pcre2_match_data *match_data;
     pcre2_match_context *mctx;
     pcre2_jit_stack *jit_stack;
+#endif
     const char *ascii_cache_buf;
     size_t ascii_cache_len;
     bool ascii_cache_is_ascii;
-#endif
     uint8_t dummy;
 };
 
 struct crg_pattern {
     crg_pat_kind_t kind;
+    crg_prefilter_kind_t prefilter_kind;
+    size_t min_match_len;
     bool case_insensitive;
     bool word_regexp;
     bool line_regexp;
     bool multiline;
     bool multiline_dotall;
     bool crlf;
+    bool opt_no_unicode;
+    bool opt_null_data;
     bool may_match_nul;
     bool never_matches;
-    bool prefilter_is_teddy;
+    bool has_glushkov;
 
     // Owned literal storage (for CRG_PAT_LITERAL, CRG_PAT_TEDDY, CRG_PAT_REGEX_PREFILTER)
     char **owned_lits;
@@ -335,8 +376,19 @@ struct crg_pattern {
     // Multi-literal SIMD Teddy (CRG_PAT_TEDDY or multi-literal CRG_PAT_REGEX_PREFILTER)
     crg_teddy_t teddy;
 
+    // 2-byte SIMD character-class + literal transition prefilter (CRG_PF_CLASS_LIT)
+    crg_class_lit_t class_lit;
+
     // >64-literal Aho-Corasick DFA (CRG_PAT_AHO)
     crg_aho_t aho;
+
+    // Zero-dlopen 64-bit Glushkov / Shift-And bit-parallel NFA (allocated only when active)
+    crg_glushkov_t *glushkov;
+
+    // Saved single-pattern source for lazy PCRE2 compilation when Glushkov is primary
+    char *lazy_pat_src;
+    _Atomic uint8_t lazy_re_init;
+    pthread_mutex_t lazy_re_mu;
 
     // Compiled regex backend (CRG_PAT_REGEX or CRG_PAT_REGEX_PREFILTER)
 #if defined(CRG_HAVE_PCRE2)
@@ -1433,6 +1485,1448 @@ static bool extract_prefilter_literals(const crg_pattern_opts_t *opts, bool ci, 
 }
 
 /* ============================================================================
+ * 2-Byte Character-Class + Literal Transition Prefilter Extraction
+ * ============================================================================ */
+typedef struct {
+    uint64_t lo; // ASCII 0..63
+    uint64_t hi; // ASCII 64..127
+} ascii_set_t;
+
+CRG_INLINE void ascii_set_add(ascii_set_t *s, uint8_t c) {
+    if (c < 64u) {
+        s->lo |= (1ULL << c);
+    } else if (c < 128u) {
+        s->hi |= (1ULL << (c - 64u));
+    }
+}
+
+CRG_INLINE bool ascii_set_has(ascii_set_t s, uint8_t c) {
+    if (c < 64u) {
+        return (s.lo & (1ULL << c)) != 0;
+    }
+    if (c < 128u) {
+        return (s.hi & (1ULL << (c - 64u))) != 0;
+    }
+    return false;
+}
+
+CRG_INLINE void ascii_set_fold_ci(ascii_set_t *s) {
+    uint64_t upper = (s->hi >> ('A' - 64)) & ((1ULL << 26) - 1ULL);
+    uint64_t lower = (s->hi >> ('a' - 64)) & ((1ULL << 26) - 1ULL);
+    uint64_t both = upper | lower;
+    s->hi |= (both << ('A' - 64)) | (both << ('a' - 64));
+}
+
+CRG_INLINE unsigned ascii_set_count(ascii_set_t s) {
+    return (unsigned)__builtin_popcountll(s.lo) + (unsigned)__builtin_popcountll(s.hi);
+}
+
+static ascii_set_t ascii_set_digit(void) {
+    ascii_set_t s = {0, 0};
+    for (uint8_t c = '0'; c <= '9'; ++c) {
+        ascii_set_add(&s, c);
+    }
+    return s;
+}
+
+static ascii_set_t ascii_set_space(bool include_nl) {
+    ascii_set_t s = {0, 0};
+    ascii_set_add(&s, ' ');
+    ascii_set_add(&s, '\t');
+    ascii_set_add(&s, '\v');
+    ascii_set_add(&s, '\f');
+    ascii_set_add(&s, '\r');
+    if (include_nl) {
+        ascii_set_add(&s, '\n');
+    }
+    return s;
+}
+
+static ascii_set_t ascii_set_word(void) {
+    ascii_set_t s = ascii_set_digit();
+    for (uint8_t c = 'A'; c <= 'Z'; ++c) {
+        ascii_set_add(&s, c);
+    }
+    for (uint8_t c = 'a'; c <= 'z'; ++c) {
+        ascii_set_add(&s, c);
+    }
+    ascii_set_add(&s, '_');
+    return s;
+}
+
+// Parse an ASCII bracket character class `[...]` starting at pat[*pos] == '['.
+// Returns false on negated/POSIX/Unicode/non-ASCII or syntax error (unless allow_negated is true).
+static bool parse_ascii_bracket_class(const char *pat, size_t len, size_t *pos, bool ci,
+                                      bool allow_negated, bool exclude_nl, ascii_set_t *out_set,
+                                      bool *out_has_escape_class) {
+    size_t i = *pos;
+    if (i >= len || pat[i] != '[') {
+        return false;
+    }
+    i++;
+    bool negated = false;
+    if (i < len && pat[i] == '^') {
+        if (!allow_negated) {
+            return false;
+        }
+        negated = true;
+        i++;
+    }
+
+    ascii_set_t s = {0, 0};
+    bool has_esc_cls = false;
+    bool first = true;
+
+    while (i < len) {
+        if (pat[i] == ']' && !first) {
+            i++;
+            if (ci) {
+                ascii_set_fold_ci(&s);
+            }
+            if (negated) {
+                s.lo = ~s.lo;
+                s.hi = ~s.hi;
+            }
+            if (exclude_nl) {
+                s.lo &= ~(1ULL << (unsigned)'\n');
+            }
+            if ((s.lo | s.hi) == 0) {
+                return false;
+            }
+            *pos = i;
+            *out_set = s;
+            if (out_has_escape_class != nullptr) {
+                *out_has_escape_class = has_esc_cls;
+            }
+            return true;
+        }
+        first = false;
+
+        // Reject POSIX classes [[:...]] and Rust nested classes / intersections &&
+        if (pat[i] == '[' && i + 1 < len && (pat[i + 1] == ':' || pat[i + 1] == '.' || pat[i + 1] == '=')) {
+            return false;
+        }
+        if (pat[i] == '&' && i + 1 < len && pat[i + 1] == '&') {
+            return false;
+        }
+
+        bool is_single = false;
+        uint8_t ch = 0;
+
+        if (pat[i] == '\\') {
+            if (i + 1 >= len) {
+                return false;
+            }
+            char next = pat[i + 1];
+            i += 2;
+            if (next == 'd') {
+                ascii_set_t d = ascii_set_digit();
+                s.lo |= d.lo;
+                s.hi |= d.hi;
+                has_esc_cls = true;
+                continue;
+            } else if (next == 'w') {
+                ascii_set_t w = ascii_set_word();
+                s.lo |= w.lo;
+                s.hi |= w.hi;
+                has_esc_cls = true;
+                continue;
+            } else if (next == 's') {
+                ascii_set_t sp = ascii_set_space(!exclude_nl);
+                s.lo |= sp.lo;
+                s.hi |= sp.hi;
+                has_esc_cls = true;
+                continue;
+            } else if (next == 't') {
+                is_single = true;
+                ch = (uint8_t)'\t';
+            } else if (next == 'r') {
+                is_single = true;
+                ch = (uint8_t)'\r';
+            } else if (is_escaped_literal_char(next)) {
+                is_single = true;
+                ch = (uint8_t)next;
+            } else {
+                return false;
+            }
+        } else {
+            unsigned char b = (unsigned char)pat[i++];
+            if (b >= 0x80u || b == '\n') {
+                return false;
+            }
+            is_single = true;
+            ch = (uint8_t)b;
+        }
+
+        if (is_single && i + 1 < len && pat[i] == '-' && pat[i + 1] != ']') {
+            i++; // consume '-'
+            uint8_t end_ch = 0;
+            if (pat[i] == '\\') {
+                if (i + 1 >= len) {
+                    return false;
+                }
+                char next = pat[i + 1];
+                i += 2;
+                if (next == 't') {
+                    end_ch = (uint8_t)'\t';
+                } else if (next == 'r') {
+                    end_ch = (uint8_t)'\r';
+                } else if (is_escaped_literal_char(next)) {
+                    end_ch = (uint8_t)next;
+                } else {
+                    return false;
+                }
+            } else {
+                unsigned char b = (unsigned char)pat[i++];
+                if (b >= 0x80u || b == '\n') {
+                    return false;
+                }
+                end_ch = (uint8_t)b;
+            }
+            if (end_ch < ch) {
+                return false;
+            }
+            for (unsigned c = ch; c <= end_ch; ++c) {
+                ascii_set_add(&s, (uint8_t)c);
+            }
+        } else if (is_single) {
+            ascii_set_add(&s, ch);
+        }
+    }
+    return false;
+}
+
+static void init_class_lit_from_ascii_set(crg_class_lit_t *cl, ascii_set_t set, uint8_t lit,
+                                          bool lit_is_second, bool ci, bool allow_non_ascii) {
+    ascii_set_t s_dig = ascii_set_digit();
+    ascii_set_t s_sp = ascii_set_space(true);
+    ascii_set_t s_sp_no_nl = ascii_set_space(false);
+    ascii_set_t s_word = ascii_set_word();
+    ascii_set_t s_upper = {0, ((1ULL << 26) - 1ULL) << ('A' - 64)};
+    ascii_set_t s_lower = {0, ((1ULL << 26) - 1ULL) << ('a' - 64)};
+    ascii_set_t s_alpha = {0, s_upper.hi | s_lower.hi};
+
+    if (set.lo == s_dig.lo && set.hi == s_dig.hi) {
+        crg_class_lit_init(cl, CRG_CC_DIGIT, lit, lit_is_second, ci, allow_non_ascii);
+        return;
+    }
+    if ((set.lo == s_sp.lo && set.hi == s_sp.hi) ||
+        (set.lo == s_sp_no_nl.lo && set.hi == s_sp_no_nl.hi)) {
+        crg_class_lit_init(cl, CRG_CC_SPACE, lit, lit_is_second, ci, allow_non_ascii);
+        return;
+    }
+    if (set.lo == s_word.lo && set.hi == s_word.hi) {
+        crg_class_lit_init(cl, CRG_CC_WORD, lit, lit_is_second, ci, allow_non_ascii);
+        return;
+    }
+    if (set.lo == s_alpha.lo && set.hi == s_alpha.hi) {
+        crg_class_lit_init(cl, CRG_CC_ALPHA, lit, lit_is_second, ci, allow_non_ascii);
+        return;
+    }
+    if (set.lo == s_upper.lo && set.hi == s_upper.hi) {
+        crg_class_lit_init(cl, CRG_CC_UPPER, lit, lit_is_second, ci, allow_non_ascii);
+        return;
+    }
+    if (set.lo == s_lower.lo && set.hi == s_lower.hi) {
+        crg_class_lit_init(cl, CRG_CC_LOWER, lit, lit_is_second, ci, allow_non_ascii);
+        return;
+    }
+
+    // Check if contiguous range [lo_b .. hi_b]
+    unsigned min_b = 128;
+    unsigned max_b = 0;
+    unsigned cnt = 0;
+    for (unsigned c = 0; c < 128; ++c) {
+        if (ascii_set_has(set, (uint8_t)c)) {
+            if (c < min_b) {
+                min_b = c;
+            }
+            if (c > max_b) {
+                max_b = c;
+            }
+            cnt++;
+        }
+    }
+    if (cnt > 0 && cnt == (max_b - min_b + 1u)) {
+        crg_class_lit_init_range(cl, (uint8_t)min_b, (uint8_t)max_b, lit, lit_is_second, ci,
+                                 allow_non_ascii);
+        return;
+    }
+
+    uint8_t bitmap[16] = {0};
+    for (unsigned c = 0; c < 128; ++c) {
+        if (ascii_set_has(set, (uint8_t)c)) {
+            bitmap[c >> 3] |= (uint8_t)(1u << (c & 7u));
+        }
+    }
+    crg_class_lit_init_ascii_set(cl, bitmap, lit, lit_is_second, ci, allow_non_ascii);
+}
+
+static bool is_good_class_lit_candidate(ascii_set_t set, uint8_t lit, bool ci) {
+    uint8_t lb = ci ? crg_ascii_tolower(lit) : lit;
+    if (lb == ' ' || lb == '\t' || lb == '\r' || lb == '\n') {
+        return false;
+    }
+    unsigned sz = ascii_set_count(set);
+    if (sz == 0 || sz > 64) {
+        return false;
+    }
+    if (is_good_single_byte_prefilter(lb, ci)) {
+        return true;
+    }
+    // Even for common letters, pairing with a tight class (<= 16 bytes, e.g. digits) is selective
+    return sz <= 16;
+}
+
+static bool has_top_level_alternation(const char *pat, size_t len) {
+    int depth = 0;
+    for (size_t i = 0; i < len; ++i) {
+        if (pat[i] == '\\') {
+            i++;
+            continue;
+        }
+        if (pat[i] == '[') {
+            if (!skip_char_class(pat, len, &i)) {
+                return true;
+            }
+            i--;
+            continue;
+        }
+        if (pat[i] == '(') {
+            depth++;
+        } else if (pat[i] == ')') {
+            depth--;
+            if (depth < 0) {
+                return true;
+            }
+        } else if (pat[i] == '|' && depth == 0) {
+            return true;
+        }
+    }
+    return depth != 0;
+}
+
+static bool extract_prefilter_class_lit(const crg_pattern_opts_t *opts, bool ci,
+                                        crg_class_lit_t *out_cl) {
+    if (opts->multiline || opts->fixed_strings || opts->pattern_count != 1) {
+        return false;
+    }
+    const char *pat = opts->patterns[0];
+    size_t len = strlen(pat);
+    if (len < 2 || regex_has_inline_case_flag(pat, len) || has_top_level_alternation(pat, len)) {
+        return false;
+    }
+    if (ci && bytes_has_non_ascii(pat, len)) {
+        return false;
+    }
+
+    enum : uint8_t { PREV_NONE = 0, PREV_LIT = 1, PREV_CLASS = 2 };
+    uint8_t prev_kind = PREV_NONE;
+    uint8_t prev_lit = 0;
+    ascii_set_t prev_set = {0, 0};
+    bool prev_allow_non_ascii = false;
+
+    bool have_best = false;
+    uint32_t best_score = UINT32_MAX;
+    crg_class_lit_t best_cl = {0};
+
+    size_t i = 0;
+    while (i < len) {
+        char c = pat[i];
+        if (c == '^' || c == '$') {
+            prev_kind = PREV_NONE;
+            i++;
+            continue;
+        }
+        if (c == '.') {
+            prev_kind = PREV_NONE;
+            i++;
+            size_t mr = 0;
+            bool hq = false;
+            parse_quantifier(pat, len, &i, &mr, &hq);
+            continue;
+        }
+        if (c == '(') {
+            prev_kind = PREV_NONE;
+            size_t close_pos = 0;
+            bool has_alt = false;
+            if (!find_matching_paren(pat, len, i, &close_pos, &has_alt)) {
+                return false;
+            }
+            i = close_pos + 1;
+            size_t mr = 0;
+            bool hq = false;
+            parse_quantifier(pat, len, &i, &mr, &hq);
+            continue;
+        }
+        if (c == '[') {
+            size_t next_i = i;
+            ascii_set_t cset = {0, 0};
+            bool has_esc_cls = false;
+            bool ok_cls = parse_ascii_bracket_class(pat, len, &next_i, ci, false, true, &cset,
+                                                    &has_esc_cls);
+            if (!ok_cls) {
+                if (!skip_char_class(pat, len, &i)) {
+                    return false;
+                }
+                size_t mr = 0;
+                bool hq = false;
+                parse_quantifier(pat, len, &i, &mr, &hq);
+                prev_kind = PREV_NONE;
+                continue;
+            }
+            i = next_i;
+            size_t min_rep = 1;
+            bool has_q = false;
+            parse_quantifier(pat, len, &i, &min_rep, &has_q);
+            if (min_rep == 0) {
+                prev_kind = PREV_NONE;
+                continue;
+            }
+            bool allow_na = has_esc_cls && !opts->no_unicode;
+            if (prev_kind == PREV_LIT && is_good_class_lit_candidate(cset, prev_lit, ci)) {
+                uint8_t lb = ci ? crg_ascii_tolower(prev_lit) : prev_lit;
+                uint32_t score = (uint32_t)ascii_set_count(cset) * (uint32_t)k_pat_byte_freq[lb] + 5u;
+                if (!have_best || score < best_score) {
+                    have_best = true;
+                    best_score = score;
+                    init_class_lit_from_ascii_set(&best_cl, cset, prev_lit, false, ci, allow_na);
+                }
+            }
+            prev_kind = PREV_CLASS;
+            prev_set = cset;
+            prev_allow_non_ascii = allow_na;
+            continue;
+        }
+        if (c == '\\') {
+            if (i + 1 >= len) {
+                break;
+            }
+            char next = pat[i + 1];
+            if (next == 'b' || next == 'B') {
+                prev_kind = PREV_NONE;
+                i += 2;
+                continue;
+            }
+            if (next == 'd' || next == 's' || next == 'w') {
+                ascii_set_t cset = (next == 'd') ? ascii_set_digit()
+                                                 : (next == 's' ? ascii_set_space(true)
+                                                                : ascii_set_word());
+                i += 2;
+                size_t min_rep = 1;
+                bool has_q = false;
+                parse_quantifier(pat, len, &i, &min_rep, &has_q);
+                if (min_rep == 0) {
+                    prev_kind = PREV_NONE;
+                    continue;
+                }
+                bool allow_na = !opts->no_unicode;
+                if (prev_kind == PREV_LIT && is_good_class_lit_candidate(cset, prev_lit, ci)) {
+                    uint8_t lb = ci ? crg_ascii_tolower(prev_lit) : prev_lit;
+                    uint32_t score =
+                        (uint32_t)ascii_set_count(cset) * (uint32_t)k_pat_byte_freq[lb] + 5u;
+                    if (!have_best || score < best_score) {
+                        have_best = true;
+                        best_score = score;
+                        init_class_lit_from_ascii_set(&best_cl, cset, prev_lit, false, ci, allow_na);
+                    }
+                }
+                prev_kind = PREV_CLASS;
+                prev_set = cset;
+                prev_allow_non_ascii = allow_na;
+                continue;
+            }
+            bool is_lit = false;
+            uint8_t lit_ch = 0;
+            if (is_escaped_literal_char(next)) {
+                is_lit = true;
+                lit_ch = (uint8_t)next;
+            } else if (next == 't') {
+                is_lit = true;
+                lit_ch = (uint8_t)'\t';
+            } else if (next == 'r') {
+                is_lit = true;
+                lit_ch = (uint8_t)'\r';
+            }
+            if (is_lit) {
+                i += 2;
+                size_t min_rep = 1;
+                bool has_q = false;
+                parse_quantifier(pat, len, &i, &min_rep, &has_q);
+                if (min_rep == 0) {
+                    prev_kind = PREV_NONE;
+                    continue;
+                }
+                if (prev_kind == PREV_CLASS && is_good_class_lit_candidate(prev_set, lit_ch, ci)) {
+                    uint8_t lb = ci ? crg_ascii_tolower(lit_ch) : lit_ch;
+                    uint32_t score =
+                        (uint32_t)ascii_set_count(prev_set) * (uint32_t)k_pat_byte_freq[lb];
+                    if (!have_best || score < best_score) {
+                        have_best = true;
+                        best_score = score;
+                        init_class_lit_from_ascii_set(&best_cl, prev_set, lit_ch, true, ci,
+                                                      prev_allow_non_ascii);
+                    }
+                }
+                prev_kind = PREV_LIT;
+                prev_lit = lit_ch;
+                continue;
+            }
+            // Any other escape (\p, \x, \u, \K, etc.)
+            prev_kind = PREV_NONE;
+            i += 2;
+            if ((next == 'p' || next == 'P') && i < len && pat[i] == '{') {
+                while (i < len && pat[i] != '}') {
+                    i++;
+                }
+                if (i < len) {
+                    i++;
+                }
+            } else if (next == 'x' || next == 'u' || next == 'U') {
+                uint32_t dummy_cp = 0;
+                size_t digits = (next == 'x') ? 2u : (next == 'u' ? 4u : 8u);
+                scan_hex_escape(pat, len, &i, digits, &dummy_cp);
+            }
+            size_t mr = 0;
+            bool hq = false;
+            parse_quantifier(pat, len, &i, &mr, &hq);
+            continue;
+        }
+        if (c == '*' || c == '+' || c == '?' || c == ')' || c == ']' || c == '{' || c == '}' ||
+            c == '\n') {
+            prev_kind = PREV_NONE;
+            i++;
+            continue;
+        }
+        unsigned char b = (unsigned char)c;
+        if (ci && b >= 0x80u) {
+            return false;
+        }
+        i++;
+        size_t min_rep = 1;
+        bool has_q = false;
+        parse_quantifier(pat, len, &i, &min_rep, &has_q);
+        if (min_rep == 0) {
+            prev_kind = PREV_NONE;
+            continue;
+        }
+        if (prev_kind == PREV_CLASS && is_good_class_lit_candidate(prev_set, b, ci)) {
+            uint8_t lb = ci ? crg_ascii_tolower(b) : b;
+            uint32_t score = (uint32_t)ascii_set_count(prev_set) * (uint32_t)k_pat_byte_freq[lb];
+            if (!have_best || score < best_score) {
+                have_best = true;
+                best_score = score;
+                init_class_lit_from_ascii_set(&best_cl, prev_set, b, true, ci, prev_allow_non_ascii);
+            }
+        }
+        prev_kind = PREV_LIT;
+        prev_lit = b;
+    }
+
+    if (have_best) {
+        *out_cl = best_cl;
+        return true;
+    }
+    return false;
+}
+
+/* ============================================================================
+ * 64-Bit Glushkov / Shift-And Bit-Parallel NFA Compiler & Matcher
+ * ============================================================================ */
+typedef struct {
+    uint64_t first;
+    uint64_t last;
+    uint64_t all_pos;
+    ascii_set_t first_chars;
+    ascii_set_t body_chars;
+    size_t min_len;
+    size_t max_len; // SIZE_MAX if unbounded
+    bool nullable;
+} gl_frag_t;
+
+typedef struct {
+    const char *src;
+    size_t len;
+    size_t pos;
+    bool ci;
+    crg_glushkov_t *g;
+    uint8_t num_pos;
+    int depth;
+} gl_parser_t;
+
+static bool gl_add_pos(gl_parser_t *p, ascii_set_t set, gl_frag_t *out) {
+    if (p->num_pos >= CRG_GLUSHKOV_MAX_POS) {
+        return false;
+    }
+    // Single-line Glushkov never matches '\n'
+    set.lo &= ~(1ULL << (unsigned)'\n');
+    if ((set.lo | set.hi) == 0) {
+        return false;
+    }
+    uint8_t k = p->num_pos++;
+    uint64_t bit = 1ULL << k;
+    for (unsigned c = 0; c < 64; ++c) {
+        if ((set.lo & (1ULL << c)) != 0) {
+            p->g->char_mask[c] |= bit;
+        }
+    }
+    for (unsigned c = 0; c < 64; ++c) {
+        if ((set.hi & (1ULL << c)) != 0) {
+            p->g->char_mask[64u + c] |= bit;
+        }
+    }
+    out->first = bit;
+    out->last = bit;
+    out->all_pos = bit;
+    out->first_chars = set;
+    out->body_chars = set;
+    out->min_len = 1;
+    out->max_len = 1;
+    out->nullable = false;
+    return true;
+}
+
+static gl_frag_t gl_concat_frags(gl_parser_t *p, gl_frag_t a, gl_frag_t b) {
+    uint64_t m = a.last;
+    while (m != 0) {
+        unsigned bit = (unsigned)__builtin_ctzll(m);
+        m &= m - 1ULL;
+        p->g->follow[bit] |= b.first;
+    }
+    gl_frag_t r;
+    r.first = a.first | (a.nullable ? b.first : 0ULL);
+    r.last = b.last | (b.nullable ? a.last : 0ULL);
+    r.all_pos = a.all_pos | b.all_pos;
+    r.first_chars.lo = a.first_chars.lo | (a.nullable ? b.first_chars.lo : 0ULL);
+    r.first_chars.hi = a.first_chars.hi | (a.nullable ? b.first_chars.hi : 0ULL);
+    r.body_chars.lo = a.body_chars.lo | b.body_chars.lo;
+    r.body_chars.hi = a.body_chars.hi | b.body_chars.hi;
+    r.min_len = a.min_len + b.min_len;
+    r.max_len = (a.max_len == SIZE_MAX || b.max_len == SIZE_MAX) ? SIZE_MAX : (a.max_len + b.max_len);
+    r.nullable = a.nullable && b.nullable;
+    return r;
+}
+
+static void gl_make_plus(gl_parser_t *p, gl_frag_t *f) {
+    uint64_t m = f->last;
+    while (m != 0) {
+        unsigned bit = (unsigned)__builtin_ctzll(m);
+        m &= m - 1ULL;
+        p->g->follow[bit] |= f->first;
+    }
+    f->max_len = SIZE_MAX;
+}
+
+static void gl_make_opt(gl_frag_t *f) {
+    f->nullable = true;
+    f->min_len = 0;
+}
+
+static bool gl_parse_alt(gl_parser_t *p, bool end_anchored, gl_frag_t *out);
+
+static bool gl_parse_atom(gl_parser_t *p, gl_frag_t *out) {
+    if (p->pos >= p->len) {
+        return false;
+    }
+    char c = p->src[p->pos];
+    if (c == '(') {
+        if (p->depth >= 16) {
+            return false;
+        }
+        p->pos++;
+        if (p->pos < p->len && p->src[p->pos] == '?') {
+            if (p->pos + 1 < p->len && p->src[p->pos + 1] == ':') {
+                p->pos += 2; // non-capturing group (?:...)
+            } else {
+                return false; // lookaround, inline flags, named capture, etc. -> PCRE2
+            }
+        } else {
+            p->g->has_captures = true;
+        }
+        p->depth++;
+        bool ok = gl_parse_alt(p, false, out);
+        p->depth--;
+        if (!ok || p->pos >= p->len || p->src[p->pos] != ')') {
+            return false;
+        }
+        p->pos++;
+        return true;
+    }
+    if (c == '[') {
+        ascii_set_t set = {0, 0};
+        if (!parse_ascii_bracket_class(p->src, p->len, &p->pos, p->ci, true, true, &set, nullptr)) {
+            return false;
+        }
+        return gl_add_pos(p, set, out);
+    }
+    if (c == '.') {
+        p->pos++;
+        p->g->has_dot = true;
+        ascii_set_t all = {UINT64_MAX & ~(1ULL << (unsigned)'\n'), UINT64_MAX};
+        return gl_add_pos(p, all, out);
+    }
+    if (c == '\\') {
+        if (p->pos + 1 >= p->len) {
+            return false;
+        }
+        char next = p->src[p->pos + 1];
+        p->pos += 2;
+        ascii_set_t set = {0, 0};
+        if (next == 'd') {
+            set = ascii_set_digit();
+        } else if (next == 'D') {
+            ascii_set_t d = ascii_set_digit();
+            set.lo = ~d.lo & ~(1ULL << (unsigned)'\n');
+            set.hi = ~d.hi;
+        } else if (next == 'w') {
+            set = ascii_set_word();
+        } else if (next == 'W') {
+            ascii_set_t w = ascii_set_word();
+            set.lo = ~w.lo & ~(1ULL << (unsigned)'\n');
+            set.hi = ~w.hi;
+        } else if (next == 's') {
+            set = ascii_set_space(false);
+        } else if (next == 'S') {
+            ascii_set_t sp = ascii_set_space(true);
+            set.lo = ~sp.lo & ~(1ULL << (unsigned)'\n');
+            set.hi = ~sp.hi;
+        } else if (next == 't') {
+            ascii_set_add(&set, '\t');
+        } else if (next == 'r') {
+            ascii_set_add(&set, '\r');
+        } else if (is_escaped_literal_char(next)) {
+            ascii_set_add(&set, (uint8_t)next);
+            if (p->ci) {
+                ascii_set_fold_ci(&set);
+            }
+        } else {
+            // Backreferences, \b inside group, \p, \x, \u, \K, etc. -> PCRE2
+            return false;
+        }
+        return gl_add_pos(p, set, out);
+    }
+    if (c == '^' || c == '$' || c == '*' || c == '+' || c == '?' || c == '{' || c == '}' ||
+        c == '|' || c == ')' || c == ']' || c == '\n') {
+        return false;
+    }
+    unsigned char b = (unsigned char)c;
+    if (b >= 0x80u || b == 0u) {
+        return false;
+    }
+    p->pos++;
+    ascii_set_t set = {0, 0};
+    ascii_set_add(&set, b);
+    if (p->ci) {
+        ascii_set_fold_ci(&set);
+    }
+    return gl_add_pos(p, set, out);
+}
+
+static bool gl_parse_quantified(gl_parser_t *p, gl_frag_t *out) {
+    size_t atom_start = p->pos;
+    gl_frag_t base;
+    if (!gl_parse_atom(p, &base)) {
+        return false;
+    }
+    size_t atom_end = p->pos;
+
+    if (p->pos >= p->len) {
+        *out = base;
+        return true;
+    }
+
+    char q = p->src[p->pos];
+    if (q != '?' && q != '*' && q != '+' && q != '{') {
+        *out = base;
+        return true;
+    }
+
+    size_t min_rep = 1;
+    size_t max_rep = 1;
+    bool unbounded = false;
+
+    if (q == '?') {
+        min_rep = 0;
+        max_rep = 1;
+        p->pos++;
+    } else if (q == '*') {
+        min_rep = 0;
+        unbounded = true;
+        p->pos++;
+    } else if (q == '+') {
+        min_rep = 1;
+        unbounded = true;
+        p->pos++;
+    } else {
+        // Parse {n}, {n,}, {n,m}
+        size_t j = p->pos + 1;
+        size_t n = 0;
+        bool has_n = false;
+        while (j < p->len && p->src[j] >= '0' && p->src[j] <= '9') {
+            n = n * 10u + (size_t)(p->src[j] - '0');
+            if (n > CRG_GLUSHKOV_MAX_POS) {
+                return false;
+            }
+            has_n = true;
+            j++;
+        }
+        if (!has_n || j >= p->len) {
+            return false;
+        }
+        if (p->src[j] == '}') {
+            min_rep = n;
+            max_rep = n;
+            j++;
+        } else if (p->src[j] == ',') {
+            j++;
+            if (j < p->len && p->src[j] == '}') {
+                min_rep = n;
+                unbounded = true;
+                j++;
+            } else {
+                size_t m = 0;
+                bool has_m = false;
+                while (j < p->len && p->src[j] >= '0' && p->src[j] <= '9') {
+                    m = m * 10u + (size_t)(p->src[j] - '0');
+                    if (m > CRG_GLUSHKOV_MAX_POS) {
+                        return false;
+                    }
+                    has_m = true;
+                    j++;
+                }
+                if (!has_m || j >= p->len || p->src[j] != '}' || m < n) {
+                    return false;
+                }
+                min_rep = n;
+                max_rep = m;
+                j++;
+            }
+        } else {
+            return false;
+        }
+        p->pos = j;
+    }
+
+    // Reject lazy (*?, +?, ??, {n,m}?) and possessive (*+, ++, ?+, {n,m}+) quantifiers
+    if (p->pos < p->len && (p->src[p->pos] == '?' || p->src[p->pos] == '+')) {
+        return false;
+    }
+
+    // Reject {0} / {0,0} or quantified variable-length subexpressions (e.g. (a+b?)+)
+    if (!unbounded && max_rep == 0) {
+        return false;
+    }
+    if ((unbounded || min_rep != max_rep) && base.min_len != base.max_len) {
+        return false;
+    }
+
+    size_t after_quant = p->pos;
+
+    if (unbounded) {
+        if (min_rep == 0) {
+            gl_make_plus(p, &base);
+            gl_make_opt(&base);
+            *out = base;
+            return true;
+        }
+        if (min_rep == 1) {
+            gl_make_plus(p, &base);
+            *out = base;
+            return true;
+        }
+        // {n,} with n >= 2: (n - 1) mandatory copies followed by 1 copy with '+'
+        gl_frag_t acc = base;
+        for (size_t rep = 1; rep < min_rep; ++rep) {
+            p->pos = atom_start;
+            gl_frag_t copy;
+            if (!gl_parse_atom(p, &copy) || p->pos != atom_end) {
+                return false;
+            }
+            if (rep + 1 == min_rep) {
+                gl_make_plus(p, &copy);
+            }
+            acc = gl_concat_frags(p, acc, copy);
+        }
+        p->pos = after_quant;
+        *out = acc;
+        return true;
+    }
+
+    // Bounded {min_rep, max_rep} with max_rep >= 1
+    if (min_rep == 1 && max_rep == 1) {
+        *out = base;
+        return true;
+    }
+    if (min_rep == 0 && max_rep == 1) {
+        gl_make_opt(&base);
+        *out = base;
+        return true;
+    }
+
+    // Collect copies: first copy is `base`, then (max_rep - 1) fresh clones
+    gl_frag_t copies[CRG_GLUSHKOV_MAX_POS];
+    copies[0] = base;
+    for (size_t rep = 1; rep < max_rep; ++rep) {
+        p->pos = atom_start;
+        if (!gl_parse_atom(p, &copies[rep]) || p->pos != atom_end) {
+            return false;
+        }
+    }
+    p->pos = after_quant;
+
+    // Build optional tail right-associatively: c_{min} (c_{min+1} (... )?)?
+    // Keeps follow[k] strictly linear (pure Shift-And!).
+    gl_frag_t acc;
+    if (min_rep == max_rep) {
+        acc = copies[0];
+        for (size_t k = 1; k < max_rep; ++k) {
+            acc = gl_concat_frags(p, acc, copies[k]);
+        }
+    } else {
+        gl_frag_t tail = copies[max_rep - 1];
+        gl_make_opt(&tail);
+        for (size_t k = max_rep - 1; k > min_rep; --k) {
+            tail = gl_concat_frags(p, copies[k - 1], tail);
+            gl_make_opt(&tail);
+        }
+        if (min_rep == 0) {
+            acc = tail;
+        } else {
+            acc = copies[0];
+            for (size_t k = 1; k < min_rep; ++k) {
+                acc = gl_concat_frags(p, acc, copies[k]);
+            }
+            acc = gl_concat_frags(p, acc, tail);
+        }
+    }
+
+    *out = acc;
+    return true;
+}
+
+static bool gl_parse_concat(gl_parser_t *p, bool end_anchored, gl_frag_t *out) {
+    gl_frag_t items[CRG_GLUSHKOV_MAX_POS];
+    size_t count = 0;
+
+    while (p->pos < p->len && p->src[p->pos] != '|' && p->src[p->pos] != ')') {
+        if (count >= CRG_GLUSHKOV_MAX_POS) {
+            return false;
+        }
+        if (!gl_parse_quantified(p, &items[count])) {
+            return false;
+        }
+        count++;
+    }
+    if (count == 0) {
+        return false; // reject empty branches
+    }
+
+    // Verify greedy leftmost-first == longest-from-start equivalence right-to-left:
+    // Every variable-length item must either be end-anchored, have a strictly fixed-length
+    // suffix (including empty suffix at tail), or have body_chars disjoint from suffix first_chars.
+    bool suf_fixed = true;
+    ascii_set_t suf_first = {0, 0};
+    for (size_t idx = count; idx > 0; --idx) {
+        size_t i = idx - 1;
+        if (items[i].min_len != items[i].max_len) {
+            bool disjoint = ((items[i].body_chars.lo & suf_first.lo) == 0) &&
+                            ((items[i].body_chars.hi & suf_first.hi) == 0);
+            if (!end_anchored && !suf_fixed && !disjoint) {
+                return false;
+            }
+        }
+        suf_fixed = suf_fixed && (items[i].min_len == items[i].max_len);
+        if (items[i].nullable) {
+            suf_first.lo |= items[i].first_chars.lo;
+            suf_first.hi |= items[i].first_chars.hi;
+        } else {
+            suf_first = items[i].first_chars;
+        }
+    }
+
+    gl_frag_t acc = items[0];
+    for (size_t i = 1; i < count; ++i) {
+        acc = gl_concat_frags(p, acc, items[i]);
+    }
+    *out = acc;
+    return true;
+}
+
+static bool gl_parse_alt(gl_parser_t *p, bool end_anchored, gl_frag_t *out) {
+    gl_frag_t acc;
+    if (!gl_parse_concat(p, end_anchored, &acc)) {
+        return false;
+    }
+
+    while (p->pos < p->len && p->src[p->pos] == '|') {
+        p->pos++;
+        gl_frag_t rhs;
+        if (!gl_parse_concat(p, end_anchored, &rhs)) {
+            return false;
+        }
+        if (acc.nullable || rhs.nullable) {
+            return false;
+        }
+        bool disjoint_first = ((acc.first_chars.lo & rhs.first_chars.lo) == 0) &&
+                              ((acc.first_chars.hi & rhs.first_chars.hi) == 0);
+        bool same_fixed_len = (acc.min_len == acc.max_len) && (rhs.min_len == rhs.max_len) &&
+                              (acc.min_len == rhs.min_len);
+        if (!disjoint_first && !same_fixed_len) {
+            return false;
+        }
+        acc.first |= rhs.first;
+        acc.last |= rhs.last;
+        acc.all_pos |= rhs.all_pos;
+        acc.first_chars.lo |= rhs.first_chars.lo;
+        acc.first_chars.hi |= rhs.first_chars.hi;
+        acc.body_chars.lo |= rhs.body_chars.lo;
+        acc.body_chars.hi |= rhs.body_chars.hi;
+        if (rhs.min_len < acc.min_len) {
+            acc.min_len = rhs.min_len;
+        }
+        if (acc.max_len == SIZE_MAX || rhs.max_len == SIZE_MAX) {
+            acc.max_len = SIZE_MAX;
+        } else if (rhs.max_len > acc.max_len) {
+            acc.max_len = rhs.max_len;
+        }
+    }
+
+    *out = acc;
+    return true;
+}
+
+static bool crg_glushkov_compile(const crg_pattern_opts_t *opts, bool ci, crg_glushkov_t *g) {
+    if (opts->fixed_strings || opts->force_pcre2 || opts->multiline || opts->multiline_dotall ||
+        opts->pattern_count != 1 || opts->patterns[0] == nullptr) {
+        return false;
+    }
+    const char *pat = opts->patterns[0];
+    size_t len = strlen(pat);
+    if (len == 0 || bytes_has_non_ascii(pat, len) || regex_has_inline_case_flag(pat, len)) {
+        return false;
+    }
+
+    memset(g, 0, sizeof(*g));
+    if (opts->line_regexp) {
+        g->anchor_start = true;
+        g->anchor_end = true;
+    } else if (opts->word_regexp) {
+        g->word_regexp = true;
+    }
+
+    // Strip leading ^ / \b and trailing $ / \b ONLY when there is no top-level '|'
+    size_t start = 0;
+    size_t end = len;
+    if (!has_top_level_alternation(pat, len)) {
+        bool progress = true;
+        while (progress && start < end) {
+            progress = false;
+            if (pat[start] == '^') {
+                g->anchor_start = true;
+                start++;
+                progress = true;
+            } else if (start + 1 < end && pat[start] == '\\' && pat[start + 1] == 'b') {
+                g->anchor_wb_start = true;
+                start += 2;
+                progress = true;
+            }
+        }
+        progress = true;
+        while (progress && start < end) {
+            progress = false;
+            // Ensure '$' or '\b' at end is not itself escaped by an odd number of backslashes
+            if (pat[end - 1] == '$') {
+                size_t bs = 0;
+                while (end - 1 - bs > start && pat[end - 2 - bs] == '\\') {
+                    bs++;
+                }
+                if ((bs & 1u) == 0) {
+                    g->anchor_end = true;
+                    end--;
+                    progress = true;
+                }
+            } else if (end >= start + 2 && pat[end - 2] == '\\' && pat[end - 1] == 'b') {
+                size_t bs = 0;
+                while (end - 2 - bs > start && pat[end - 3 - bs] == '\\') {
+                    bs++;
+                }
+                if ((bs & 1u) == 0) {
+                    g->anchor_wb_end = true;
+                    end -= 2;
+                    progress = true;
+                }
+            }
+        }
+    }
+
+    if (start >= end) {
+        return false;
+    }
+
+    gl_parser_t parser = {
+        .src = pat + start,
+        .len = end - start,
+        .pos = 0,
+        .ci = ci,
+        .g = g,
+        .num_pos = 0,
+        .depth = 0,
+    };
+
+    gl_frag_t root;
+    if (!gl_parse_alt(&parser, g->anchor_end, &root) || parser.pos != parser.len) {
+        return false;
+    }
+    if (root.nullable || root.min_len == 0 || parser.num_pos == 0 ||
+        parser.num_pos > CRG_GLUSHKOV_MAX_POS) {
+        return false;
+    }
+
+    g->first_pos = root.first;
+    g->last_pos = root.last;
+    g->num_pos = parser.num_pos;
+    g->min_len = root.min_len;
+    g->char_mask['\n'] = 0ULL;
+
+    // Detect pure Shift-And linear chain (follow[k] ⊆ {k, k+1} for all k)
+    bool is_sa = true;
+    uint64_t snext = 0;
+    uint64_t sself = 0;
+    for (uint8_t k = 0; k < g->num_pos; ++k) {
+        uint64_t f = g->follow[k];
+        uint64_t allowed = (1ULL << k) | ((k + 1u < g->num_pos) ? (1ULL << (k + 1u)) : 0ULL);
+        if ((f & ~allowed) != 0) {
+            is_sa = false;
+            break;
+        }
+        if ((f & (1ULL << k)) != 0) {
+            sself |= (1ULL << k);
+        }
+        if (k + 1u < g->num_pos && (f & (1ULL << (k + 1u))) != 0) {
+            snext |= (1ULL << k);
+        }
+    }
+    g->is_shift_and = is_sa;
+    g->shift_next_mask = snext;
+    g->shift_self_mask = sself;
+    return true;
+}
+
+CRG_INLINE uint64_t glushkov_step(const crg_glushkov_t *g, uint64_t state) {
+    if (CRG_LIKELY(g->is_shift_and)) {
+        return ((state & g->shift_next_mask) << 1) | (state & g->shift_self_mask);
+    }
+    uint64_t next = 0;
+    uint64_t s = state;
+    while (s != 0) {
+        unsigned bit = (unsigned)__builtin_ctzll(s);
+        s &= s - 1ULL;
+        next |= g->follow[bit];
+    }
+    return next;
+}
+
+CRG_INLINE bool glushkov_can_start(const crg_glushkov_t *g, const char *line, size_t line_len,
+                                   size_t pos) {
+    if (g->anchor_start && pos != 0) {
+        return false;
+    }
+    if (g->word_regexp && pos > 0 && crg_is_word_byte((unsigned char)line[pos - 1])) {
+        return false;
+    }
+    if (g->anchor_wb_start) {
+        bool lw = (pos > 0) && crg_is_word_byte((unsigned char)line[pos - 1]);
+        bool rw = (pos < line_len) && crg_is_word_byte((unsigned char)line[pos]);
+        if (lw == rw) {
+            return false;
+        }
+    }
+    return true;
+}
+
+CRG_INLINE bool glushkov_can_end(const crg_glushkov_t *g, const char *line, size_t line_len,
+                                 size_t pos) {
+    if (g->anchor_end && pos != line_len) {
+        return false;
+    }
+    if (g->word_regexp && pos < line_len && crg_is_word_byte((unsigned char)line[pos])) {
+        return false;
+    }
+    if (g->anchor_wb_end) {
+        bool lw = (pos > 0) && crg_is_word_byte((unsigned char)line[pos - 1]);
+        bool rw = (pos < line_len) && crg_is_word_byte((unsigned char)line[pos]);
+        if (lw == rw) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Run anchored Glushkov NFA starting strictly at `start` in [line, line + line_len).
+// Returns longest valid match end, or SIZE_MAX if no match starts at `start`.
+static inline size_t glushkov_match_anchored(const crg_glushkov_t *g, const char *line,
+                                             size_t line_len, size_t start) {
+    if (start + g->min_len > line_len || !glushkov_can_start(g, line, line_len, start)) {
+        return SIZE_MAX;
+    }
+    const unsigned char *p = (const unsigned char *)line;
+    uint64_t st = g->first_pos & g->char_mask[p[start]];
+    if (st == 0) {
+        return SIZE_MAX;
+    }
+    size_t best_end = SIZE_MAX;
+    const uint64_t last_pos = g->last_pos;
+    size_t pos = start;
+
+    if (CRG_LIKELY(g->is_shift_and)) {
+        const uint64_t snext = g->shift_next_mask;
+        const uint64_t sself = g->shift_self_mask;
+        for (;;) {
+            if (CRG_UNLIKELY((st & last_pos) != 0) &&
+                glushkov_can_end(g, line, line_len, pos + 1)) {
+                best_end = pos + 1;
+            }
+            pos++;
+            if (pos >= line_len) {
+                break;
+            }
+            st = (((st & snext) << 1) | (st & sself)) & g->char_mask[p[pos]];
+            if (st == 0) {
+                break;
+            }
+        }
+    } else {
+        for (;;) {
+            if (CRG_UNLIKELY((st & last_pos) != 0) &&
+                glushkov_can_end(g, line, line_len, pos + 1)) {
+                best_end = pos + 1;
+            }
+            pos++;
+            if (pos >= line_len) {
+                break;
+            }
+            st = glushkov_step(g, st) & g->char_mask[p[pos]];
+            if (st == 0) {
+                break;
+            }
+        }
+    }
+    return best_end;
+}
+
+// Exact leftmost-earliest + longest-end single-line Glushkov search on pure-ASCII line.
+static bool glushkov_find_in_line(const crg_glushkov_t *g, const char *line, size_t line_len,
+                                  size_t from, crg_match_span_t *out_span) {
+    if (from + g->min_len > line_len) {
+        return false;
+    }
+    if (g->anchor_start) {
+        if (from > 0) {
+            return false;
+        }
+        size_t end = glushkov_match_anchored(g, line, line_len, 0);
+        if (end == SIZE_MAX) {
+            return false;
+        }
+        out_span->start = 0;
+        out_span->end = end;
+        return true;
+    }
+
+    const unsigned char *p = (const unsigned char *)line;
+    const uint64_t first_pos = g->first_pos;
+    const uint64_t last_pos = g->last_pos;
+    const bool has_start_cond = g->word_regexp || g->anchor_wb_start;
+    const bool has_end_cond = g->anchor_end || g->word_regexp || g->anchor_wb_end;
+
+    // Phase 1: Single-pass bit-parallel scan to detect whether any match exists and bound
+    // earliest start via `first_alive`. False-positive lines exit here with zero backtracking!
+    uint64_t st = 0;
+    size_t first_alive = from;
+    size_t accept_end = SIZE_MAX;
+
+    if (CRG_LIKELY(g->is_shift_and)) {
+        const uint64_t snext = g->shift_next_mask;
+        const uint64_t sself = g->shift_self_mask;
+        for (size_t pos = from; pos < line_len; ++pos) {
+            if (st == 0) {
+                first_alive = pos;
+            }
+            uint64_t inj = (!has_start_cond || glushkov_can_start(g, line, line_len, pos))
+                               ? first_pos
+                               : 0ULL;
+            st = (((st & snext) << 1) | (st & sself) | inj) & g->char_mask[p[pos]];
+            if (CRG_UNLIKELY((st & last_pos) != 0)) {
+                if (!has_end_cond || glushkov_can_end(g, line, line_len, pos + 1)) {
+                    accept_end = pos + 1;
+                    break;
+                }
+            }
+        }
+    } else {
+        for (size_t pos = from; pos < line_len; ++pos) {
+            if (st == 0) {
+                first_alive = pos;
+            }
+            uint64_t inj = (!has_start_cond || glushkov_can_start(g, line, line_len, pos))
+                               ? first_pos
+                               : 0ULL;
+            st = (glushkov_step(g, st) | inj) & g->char_mask[p[pos]];
+            if (CRG_UNLIKELY((st & last_pos) != 0)) {
+                if (!has_end_cond || glushkov_can_end(g, line, line_len, pos + 1)) {
+                    accept_end = pos + 1;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (accept_end == SIZE_MAX) {
+        return false;
+    }
+
+    // Phase 2: Find exact leftmost starting position s in [first_alive, accept_end)
+    // and its exact longest valid match end.
+    for (size_t s = first_alive; s < accept_end; ++s) {
+        size_t e = glushkov_match_anchored(g, line, line_len, s);
+        if (e != SIZE_MAX) {
+            out_span->start = s;
+            out_span->end = e;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Multi-line buffer search for unprefiltered Glushkov patterns on pure-ASCII buffer.
+static bool glushkov_find_in_buf(const crg_glushkov_t *g, const char *buf, size_t len, size_t from,
+                                 bool crlf, crg_match_span_t *out_span) {
+    if (from + g->min_len > len) {
+        return false;
+    }
+    // Fast path: unanchored patterns never cross '\n' because char_mask['\n'] == 0
+    // and '\n' is non-word (so \b / -w see identical boundaries).
+    if (!g->anchor_start && !g->anchor_end) {
+        return glushkov_find_in_line(g, buf, len, from, out_span);
+    }
+
+    // Anchored (^ and/or $): scan line-by-line via SIMD memchr('\n')
+    size_t pos = from;
+    if (g->anchor_start && pos > 0 && buf[pos - 1] != '\n') {
+        const char *nl = crg_simd_memchr(buf + pos, '\n', len - pos);
+        if (nl == nullptr) {
+            return false;
+        }
+        pos = (size_t)(nl - buf) + 1;
+    }
+
+    while (pos < len) {
+        const char *nl = crg_simd_memchr(buf + pos, '\n', len - pos);
+        size_t line_end = (nl != nullptr) ? (size_t)(nl - buf) : len;
+        size_t eff_end = line_end;
+        if (crlf && eff_end > pos && buf[eff_end - 1] == '\r') {
+            eff_end--;
+        }
+        crg_match_span_t lspan;
+        if (glushkov_find_in_line(g, buf + pos, eff_end - pos, 0, &lspan)) {
+            out_span->start = pos + lspan.start;
+            out_span->end = pos + lspan.end;
+            return true;
+        }
+        if (nl == nullptr) {
+            break;
+        }
+        pos = line_end + 1;
+    }
+    return false;
+}
+
+// Check if pattern contains PCRE2 \K (match start reset), which can reduce reported match length.
+static bool regex_has_reset_k(const char *pat, size_t len) {
+    for (size_t i = 0; i < len; ++i) {
+        if (pat[i] == '\\') {
+            if (i + 1 < len) {
+                if (pat[i + 1] == 'K') {
+                    return true;
+                }
+                if (pat[i + 1] == 'Q') {
+                    i += 2;
+                    while (i + 1 < len && !(pat[i] == '\\' && pat[i + 1] == 'E')) {
+                        i++;
+                    }
+                    i++;
+                    continue;
+                }
+                i++;
+            }
+        } else if (pat[i] == '[') {
+            if (!skip_char_class(pat, len, &i)) {
+                return true;
+            }
+            i--;
+        }
+    }
+    return false;
+}
+
+static bool replacement_needs_subcaptures(const char *repl, size_t repl_len) {
+    size_t i = 0;
+    while (i < repl_len) {
+        const char *dollar = crg_simd_memchr(repl + i, '$', repl_len - i);
+        if (dollar == nullptr) {
+            return false;
+        }
+        size_t dpos = (size_t)(dollar - repl);
+        if (dpos + 1 >= repl_len) {
+            return false;
+        }
+        unsigned char next = (unsigned char)repl[dpos + 1];
+        if (next == '$' || next == '&') {
+            i = dpos + 2;
+            continue;
+        }
+        if (next == '{') {
+            size_t close = dpos + 2;
+            while (close < repl_len && repl[close] != '}') {
+                close++;
+            }
+            if (close < repl_len && close > dpos + 2) {
+                size_t nlen = close - (dpos + 2);
+                const char *nm = repl + dpos + 2;
+                if (!(nlen == 1 && (nm[0] == '&' || nm[0] == '0'))) {
+                    return true;
+                }
+                i = close + 1;
+                continue;
+            }
+            i = dpos + 1;
+            continue;
+        }
+        if ((next >= 'a' && next <= 'z') || (next >= 'A' && next <= 'Z') ||
+            (next >= '0' && next <= '9') || next == '_') {
+            size_t end_id = dpos + 2;
+            while (end_id < repl_len) {
+                unsigned char ch = (unsigned char)repl[end_id];
+                if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                    (ch >= '0' && ch <= '9') || ch == '_') {
+                    end_id++;
+                } else {
+                    break;
+                }
+            }
+            size_t nlen = end_id - (dpos + 1);
+            if (!(nlen == 1 && repl[dpos + 1] == '0')) {
+                return true;
+            }
+            i = end_id;
+            continue;
+        }
+        i = dpos + 1;
+    }
+    return false;
+}
+
+/* ============================================================================
  * Combined Regex String Builder & Backend Compilation
  * ============================================================================ */
 static bool strbuf_append(char **buf, size_t *len, size_t *cap, const char *s, size_t n) {
@@ -1857,6 +3351,60 @@ static bool compile_regex_backend(crg_pattern_t *p, const crg_pattern_opts_t *op
 #endif
 }
 
+// Lazily compile the PCRE2 / POSIX fallback backend when a Glushkov pattern encounters
+// non-ASCII input, CRLF + '.', or --replace with subcapture references ($1..$N).
+static bool ensure_lazy_regex_backend(const crg_pattern_t *p) {
+    if (CRG_LIKELY(atomic_load_explicit(&p->lazy_re_init, memory_order_acquire) != 0)) {
+#if defined(CRG_HAVE_PCRE2)
+        if (p->re != nullptr) {
+            return true;
+        }
+#endif
+#if !defined(CRG_HAVE_PCRE2) || defined(CRG_PCRE2_DLOPEN)
+        return p->posix_compiled;
+#else
+        return false;
+#endif
+    }
+
+    crg_pattern_t *mp = (crg_pattern_t *)p;
+    pthread_mutex_lock(&mp->lazy_re_mu);
+    if (atomic_load_explicit(&mp->lazy_re_init, memory_order_relaxed) == 0) {
+        if (mp->lazy_pat_src != nullptr) {
+            const char *pats[1] = {mp->lazy_pat_src};
+            crg_pattern_opts_t opts = {
+                .patterns = pats,
+                .pattern_count = 1,
+                .case_mode = mp->case_insensitive ? CRG_CASE_INSENSITIVE : CRG_CASE_SENSITIVE,
+                .fixed_strings = false,
+                .word_regexp = mp->word_regexp,
+                .line_regexp = mp->line_regexp,
+                .multiline = mp->multiline,
+                .multiline_dotall = mp->multiline_dotall,
+                .force_pcre2 = false,
+                .no_unicode = mp->opt_no_unicode,
+                .crlf = mp->crlf,
+                .null_data = mp->opt_null_data,
+            };
+            char err_ignore[128];
+            (void)compile_regex_backend(mp, &opts, err_ignore, sizeof(err_ignore));
+        }
+        atomic_store_explicit(&mp->lazy_re_init, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&mp->lazy_re_mu);
+
+#if defined(CRG_HAVE_PCRE2)
+    if (p->re != nullptr) {
+        return true;
+    }
+#endif
+#if !defined(CRG_HAVE_PCRE2) || defined(CRG_PCRE2_DLOPEN)
+    return p->posix_compiled;
+#else
+    return false;
+#endif
+}
+
 /* ============================================================================
  * Public Lifecycle & Query API
  * ============================================================================ */
@@ -1881,7 +3429,11 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
     p->multiline = opts->multiline;
     p->multiline_dotall = opts->multiline_dotall;
     p->crlf = opts->crlf;
+    p->opt_no_unicode = opts->no_unicode;
+    p->opt_null_data = opts->null_data;
     p->case_insensitive = compute_case_insensitive(opts);
+    pthread_mutex_init(&p->lazy_re_mu, nullptr);
+    atomic_init(&p->lazy_re_init, 0);
 #if defined(CRG_HAVE_PCRE2)
     pthread_mutex_init(&p->crlf_mu, nullptr);
     atomic_init(&p->crlf_init, 0);
@@ -1901,6 +3453,7 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
     if (opts->pattern_count == 0) {
         p->kind = CRG_PAT_LITERAL;
         p->never_matches = true;
+        p->min_match_len = 0;
         return p;
     }
 
@@ -1914,6 +3467,7 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
     }
     if (any_empty && !opts->word_regexp && !opts->line_regexp && !opts->force_pcre2) {
         p->kind = CRG_PAT_ALL;
+        p->min_match_len = 0;
         return p;
     }
 
@@ -1970,6 +3524,7 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
                 lit_vec_free(&lits);
                 p->kind = CRG_PAT_LITERAL;
                 p->never_matches = true;
+                p->min_match_len = 0;
                 return p;
             }
 
@@ -1980,6 +3535,7 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
                 p->owned_count = 1;
                 crg_lit_finder_init(&p->lit_finder, p->owned_lits[0], p->owned_lens[0],
                                     p->case_insensitive);
+                p->min_match_len = p->lit_finder.len;
                 return p;
             }
 
@@ -1990,6 +3546,7 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
                     p->owned_lits = lits.items;
                     p->owned_lens = lits.lens;
                     p->owned_count = lits.count;
+                    p->min_match_len = p->teddy.min_len;
                     return p;
                 }
             }
@@ -1998,45 +3555,124 @@ crg_pattern_t *crg_pattern_compile(const crg_pattern_opts_t *opts, char *err_buf
                           p->case_insensitive)) {
                 lit_vec_free(&lits);
                 p->kind = CRG_PAT_AHO;
+                p->min_match_len = p->aho.min_pat_len;
                 return p;
             }
         }
         lit_vec_free(&lits);
     }
 
-    // 4. General regex compilation (PCRE2 JIT or POSIX fallback)
-    if (!compile_regex_backend(p, opts, err_buf, err_cap)) {
-        crg_pattern_destroy(p);
-        return nullptr;
+    // 4. Try zero-dlopen 64-bit Glushkov / Shift-And Bit-Parallel NFA fast path!
+    // Only activates when AST parser proves 100% exact equivalence with ripgrep semantics.
+    // PCRE2 compilation is deferred lazily until a non-ASCII line or $1..$N capture is needed.
+    if (!any_empty) {
+        crg_glushkov_t tmp_gl;
+        if (crg_glushkov_compile(opts, p->case_insensitive, &tmp_gl)) {
+            crg_glushkov_t *gl = (crg_glushkov_t *)malloc(sizeof(crg_glushkov_t));
+            size_t slen = strlen(opts->patterns[0]);
+            char *saved = (char *)malloc(slen + 1);
+            if (gl != nullptr && saved != nullptr) {
+                *gl = tmp_gl;
+                memcpy(saved, opts->patterns[0], slen + 1);
+                p->glushkov = gl;
+                p->lazy_pat_src = saved;
+                p->has_glushkov = true;
+                p->min_match_len = gl->min_len;
+#if defined(CRG_HAVE_PCRE2)
+                p->re_utf = !opts->no_unicode;
+#endif
+            } else {
+                free(gl);
+                free(saved);
+            }
+        }
     }
 
-    // 5. Try mandatory literal prefilter extraction -> CRG_PAT_REGEX_PREFILTER
-    lit_vec_t pf_lits = {0};
-    if (!any_empty && extract_prefilter_literals(opts, p->case_insensitive, &pf_lits)) {
-        if (pf_lits.count == 1) {
-            p->kind = CRG_PAT_REGEX_PREFILTER;
-            p->prefilter_is_teddy = false;
-            p->owned_lits = pf_lits.items;
-            p->owned_lens = pf_lits.lens;
-            p->owned_count = 1;
-            crg_lit_finder_init(&p->lit_finder, p->owned_lits[0], p->owned_lens[0],
-                                p->case_insensitive);
-            return p;
+    // 4b. General regex compilation (PCRE2 JIT or POSIX fallback) when Glushkov didn't handle it
+    if (!p->has_glushkov) {
+        if (!compile_regex_backend(p, opts, err_buf, err_cap)) {
+            crg_pattern_destroy(p);
+            return nullptr;
         }
-        if (pf_lits.count >= 2 && pf_lits.count <= CRG_TEDDY_MAX_PATTERNS &&
-            crg_teddy_init(&p->teddy, (const char *const *)pf_lits.items, pf_lits.lens,
-                           pf_lits.count, p->case_insensitive)) {
-            p->kind = CRG_PAT_REGEX_PREFILTER;
-            p->prefilter_is_teddy = true;
-            p->owned_lits = pf_lits.items;
-            p->owned_lens = pf_lits.lens;
-            p->owned_count = pf_lits.count;
-            return p;
+        atomic_store_explicit(&p->lazy_re_init, 1, memory_order_relaxed);
+    }
+
+    bool has_reset_k = false;
+    if (!opts->fixed_strings) {
+        for (size_t i = 0; i < opts->pattern_count; ++i) {
+            if (opts->patterns[i] != nullptr &&
+                regex_has_reset_k(opts->patterns[i], strlen(opts->patterns[i]))) {
+                has_reset_k = true;
+                break;
+            }
         }
     }
+
+    // 5. Try mandatory prefilter extraction -> CRG_PAT_REGEX_PREFILTER
+    // Priority:
+    //   a) Single literal of length >= 2 (highest selectivity: 1/65536+)
+    //   b) Multi-literal Teddy (2..64 branches)
+    //   c) 2-byte SIMD character-class + literal transition (beats 1-byte literal 10-40x!)
+    //   d) Rare 1-byte literal fallback
+    lit_vec_t pf_lits = {0};
+    bool has_pf_lits = !any_empty && extract_prefilter_literals(opts, p->case_insensitive, &pf_lits);
+
+    if (has_pf_lits && pf_lits.count == 1 && pf_lits.lens[0] >= 2) {
+        p->kind = CRG_PAT_REGEX_PREFILTER;
+        p->prefilter_kind = CRG_PF_LIT;
+        p->owned_lits = pf_lits.items;
+        p->owned_lens = pf_lits.lens;
+        p->owned_count = 1;
+        crg_lit_finder_init(&p->lit_finder, p->owned_lits[0], p->owned_lens[0],
+                            p->case_insensitive);
+        if (!p->has_glushkov && !has_reset_k) {
+            p->min_match_len = p->lit_finder.len;
+        }
+        return p;
+    }
+
+    if (has_pf_lits && pf_lits.count >= 2 && pf_lits.count <= CRG_TEDDY_MAX_PATTERNS &&
+        crg_teddy_init(&p->teddy, (const char *const *)pf_lits.items, pf_lits.lens, pf_lits.count,
+                       p->case_insensitive)) {
+        p->kind = CRG_PAT_REGEX_PREFILTER;
+        p->prefilter_kind = CRG_PF_TEDDY;
+        p->owned_lits = pf_lits.items;
+        p->owned_lens = pf_lits.lens;
+        p->owned_count = pf_lits.count;
+        if (!p->has_glushkov && !has_reset_k) {
+            p->min_match_len = p->teddy.min_len;
+        }
+        return p;
+    }
+
+    if (!any_empty && extract_prefilter_class_lit(opts, p->case_insensitive, &p->class_lit)) {
+        lit_vec_free(&pf_lits);
+        p->kind = CRG_PAT_REGEX_PREFILTER;
+        p->prefilter_kind = CRG_PF_CLASS_LIT;
+        if (!p->has_glushkov && !has_reset_k) {
+            p->min_match_len = 2;
+        }
+        return p;
+    }
+
+    if (has_pf_lits && pf_lits.count == 1) {
+        p->kind = CRG_PAT_REGEX_PREFILTER;
+        p->prefilter_kind = CRG_PF_LIT;
+        p->owned_lits = pf_lits.items;
+        p->owned_lens = pf_lits.lens;
+        p->owned_count = 1;
+        crg_lit_finder_init(&p->lit_finder, p->owned_lits[0], p->owned_lens[0],
+                            p->case_insensitive);
+        if (!p->has_glushkov && !has_reset_k) {
+            p->min_match_len = p->lit_finder.len;
+        }
+        return p;
+    }
+
     lit_vec_free(&pf_lits);
 
     p->kind = CRG_PAT_REGEX;
+    p->prefilter_kind = CRG_PF_NONE;
     return p;
 }
 
@@ -2050,6 +3686,9 @@ void crg_pattern_destroy(crg_pattern_t *p) {
     free(p->owned_lits);
     free(p->owned_lens);
     aho_destroy(&p->aho);
+    free(p->glushkov);
+    free(p->lazy_pat_src);
+    pthread_mutex_destroy(&p->lazy_re_mu);
 #if defined(CRG_HAVE_PCRE2)
     if (p->re != nullptr) {
         pcre2_fn_code_free(p->re);
@@ -2073,6 +3712,22 @@ void crg_pattern_destroy(crg_pattern_t *p) {
 
 crg_pat_kind_t crg_pattern_kind(const crg_pattern_t *p) {
     return p->kind;
+}
+
+size_t crg_pattern_min_len(const crg_pattern_t *p) {
+    if (p == nullptr || p->never_matches) {
+        return 0;
+    }
+    return p->min_match_len;
+}
+
+bool crg_pattern_uses_glushkov(const crg_pattern_t *p) {
+    return p != nullptr && p->has_glushkov;
+}
+
+bool crg_pattern_uses_class_lit(const crg_pattern_t *p) {
+    return p != nullptr && p->kind == CRG_PAT_REGEX_PREFILTER &&
+           p->prefilter_kind == CRG_PF_CLASS_LIT;
 }
 
 bool crg_pattern_is_multiline(const crg_pattern_t *p) {
@@ -2322,6 +3977,54 @@ static pcre2_code *get_crlf_re(const crg_pattern_t *p, bool *out_jit_ok) {
 }
 #endif
 
+static inline bool scratch_is_ascii_buf(crg_pat_scratch_t *sc, const char *buf, size_t len) {
+    if (len <= 256 || sc == nullptr) {
+        return !bytes_has_non_ascii(buf, len);
+    }
+    if (sc->ascii_cache_buf == buf && sc->ascii_cache_len == len) {
+        return sc->ascii_cache_is_ascii;
+    }
+    bool is_ascii = !bytes_has_non_ascii(buf, len);
+    sc->ascii_cache_buf = buf;
+    sc->ascii_cache_len = len;
+    sc->ascii_cache_is_ascii = is_ascii;
+    return is_ascii;
+}
+
+static inline bool prefilter_scan_buf(const crg_pattern_t *p, const char *buf, size_t len,
+                                      size_t scan, size_t *out_hit_off) {
+    switch (p->prefilter_kind) {
+    case CRG_PF_TEDDY: {
+        size_t ts = 0;
+        size_t te = 0;
+        if (!crg_teddy_find(&p->teddy, buf + scan, len - scan, &ts, &te)) {
+            return false;
+        }
+        *out_hit_off = scan + ts;
+        return true;
+    }
+    case CRG_PF_CLASS_LIT: {
+        const char *hit = crg_simd_find_class_lit(&p->class_lit, buf + scan, len - scan);
+        if (hit == nullptr) {
+            return false;
+        }
+        *out_hit_off = (size_t)(hit - buf);
+        return true;
+    }
+    case CRG_PF_LIT: {
+        const char *hit = crg_simd_find_lit(&p->lit_finder, buf + scan, len - scan);
+        if (hit == nullptr) {
+            return false;
+        }
+        *out_hit_off = (size_t)(hit - buf);
+        return true;
+    }
+    case CRG_PF_NONE:
+        return false;
+    }
+    return false;
+}
+
 // Run compiled regex backend once on [subject, subject + slen) starting at `startoffset`.
 // If `out_gstarts` != nullptr, fills up to CRG_MAX_CAPTURES capture group spans (SIZE_MAX if unset).
 static bool regex_exec_once(const crg_pattern_t *p, crg_pat_scratch_t *scratch,
@@ -2332,10 +4035,32 @@ static bool regex_exec_once(const crg_pattern_t *p, crg_pat_scratch_t *scratch,
         return false;
     }
 
+    if (p->has_glushkov && atomic_load_explicit(&p->lazy_re_init, memory_order_acquire) == 0) {
+        if (!ensure_lazy_regex_backend(p)) {
+            return false;
+        }
+    }
+
 #if defined(CRG_HAVE_PCRE2)
     if (CRG_LIKELY(p->re != nullptr)) {
         crg_pat_scratch_t *tmp_scratch = nullptr;
         crg_pat_scratch_t *sc = scratch;
+        if (CRG_UNLIKELY(sc != nullptr && sc->match_data == nullptr)) {
+            // Lazily populate worker scratch after lazy PCRE2 init (zero per-line allocs)
+            sc->match_data = pcre2_fn_match_data_create_from_pattern(p->re, nullptr);
+            if (sc->match_data == nullptr) {
+                sc->match_data = pcre2_fn_match_data_create(32, nullptr);
+            }
+            if (sc->match_data != nullptr) {
+                sc->mctx = pcre2_fn_match_context_create(nullptr);
+                if (p->jit_ok) {
+                    sc->jit_stack = pcre2_fn_jit_stack_create(32 * 1024, 512 * 1024, nullptr);
+                    if (sc->mctx != nullptr && sc->jit_stack != nullptr) {
+                        pcre2_fn_jit_stack_assign(sc->mctx, nullptr, sc->jit_stack);
+                    }
+                }
+            }
+        }
         if (CRG_UNLIKELY(sc == nullptr || sc->match_data == nullptr)) {
             tmp_scratch = crg_pat_scratch_new(p);
             if (tmp_scratch == nullptr) {
@@ -2555,19 +4280,8 @@ bool crg_pattern_find_next_ex(const crg_pattern_t *p, crg_pat_scratch_t *scratch
         size_t line_floor = 0;
         while (scan < len) {
             size_t hit_off = 0;
-            if (p->prefilter_is_teddy) {
-                size_t ts = 0;
-                size_t te = 0;
-                if (!crg_teddy_find(&p->teddy, buf + scan, len - scan, &ts, &te)) {
-                    return false;
-                }
-                hit_off = scan + ts;
-            } else {
-                const char *hit = crg_simd_find_lit(&p->lit_finder, buf + scan, len - scan);
-                if (hit == nullptr) {
-                    return false;
-                }
-                hit_off = (size_t)(hit - buf);
+            if (!prefilter_scan_buf(p, buf, len, scan, &hit_off)) {
+                return false;
             }
 
             const char *prev_nl = crg_simd_memrchr(buf + line_floor, '\n', hit_off - line_floor);
@@ -2580,14 +4294,24 @@ bool crg_pattern_find_next_ex(const crg_pattern_t *p, crg_pat_scratch_t *scratch
             }
 
             size_t line_from = (from > line_start) ? (from - line_start) : 0;
-            bool line_notempty = notempty_atstart && (from >= line_start);
-            crg_match_span_t lspan;
-            if (line_from <= match_end - line_start &&
-                regex_exec_once(p, scratch, buf + line_start, match_end - line_start, line_from,
-                                crlf, line_notempty, &lspan, nullptr, nullptr, nullptr)) {
-                out_span->start = line_start + lspan.start;
-                out_span->end = line_start + lspan.end;
-                return true;
+            size_t llen = match_end - line_start;
+            if (line_from <= llen) {
+                crg_match_span_t lspan;
+                bool matched = false;
+                if (p->has_glushkov && (!crlf || !p->glushkov->has_dot) &&
+                    !bytes_has_non_ascii(buf + line_start, llen)) {
+                    matched = glushkov_find_in_line(p->glushkov, buf + line_start, llen, line_from,
+                                                    &lspan);
+                } else {
+                    bool line_notempty = notempty_atstart && (from >= line_start);
+                    matched = regex_exec_once(p, scratch, buf + line_start, llen, line_from, crlf,
+                                              line_notempty, &lspan, nullptr, nullptr, nullptr);
+                }
+                if (matched) {
+                    out_span->start = line_start + lspan.start;
+                    out_span->end = line_start + lspan.end;
+                    return true;
+                }
             }
             if (line_end >= len) {
                 return false;
@@ -2599,6 +4323,11 @@ bool crg_pattern_find_next_ex(const crg_pattern_t *p, crg_pat_scratch_t *scratch
     }
 
     case CRG_PAT_REGEX: {
+        if (p->has_glushkov && (!crlf || !p->glushkov->has_dot) &&
+            scratch_is_ascii_buf(scratch, buf, len)) {
+            return glushkov_find_in_buf(p->glushkov, buf, len, from, crlf, out_span);
+        }
+
         size_t scan = from;
         size_t line_floor = 0;
         bool cur_notempty = notempty_atstart;
@@ -2708,22 +4437,31 @@ bool crg_pattern_find_in_line_ex(const crg_pattern_t *p, crg_pat_scratch_t *scra
         return aho_find_bounded(p, line, line_len, from, true, out_span);
 
     case CRG_PAT_REGEX_PREFILTER: {
-        if (p->prefilter_is_teddy) {
-            size_t ts = 0;
-            size_t te = 0;
-            if (!crg_teddy_find(&p->teddy, line + from, line_len - from, &ts, &te)) {
-                return false;
+        size_t hit_off = 0;
+        if (!prefilter_scan_buf(p, line, line_len, from, &hit_off)) {
+            return false;
+        }
+        if (p->has_glushkov && (!crlf || !p->glushkov->has_dot) &&
+            !bytes_has_non_ascii(line, line_len)) {
+            size_t eff_len = line_len;
+            if (crlf && eff_len > 0 && line[eff_len - 1] == '\r') {
+                eff_len--;
             }
-        } else {
-            if (crg_simd_find_lit(&p->lit_finder, line + from, line_len - from) == nullptr) {
-                return false;
-            }
+            return glushkov_find_in_line(p->glushkov, line, eff_len, from, out_span);
         }
         return regex_exec_once(p, scratch, line, line_len, from, crlf, notempty_atstart, out_span,
                                nullptr, nullptr, nullptr);
     }
 
     case CRG_PAT_REGEX:
+        if (p->has_glushkov && (!crlf || !p->glushkov->has_dot) &&
+            !bytes_has_non_ascii(line, line_len)) {
+            size_t eff_len = line_len;
+            if (crlf && eff_len > 0 && line[eff_len - 1] == '\r') {
+                eff_len--;
+            }
+            return glushkov_find_in_line(p->glushkov, line, eff_len, from, out_span);
+        }
         return regex_exec_once(p, scratch, line, line_len, from, crlf, notempty_atstart, out_span,
                                nullptr, nullptr, nullptr);
     }
@@ -2930,6 +4668,10 @@ bool crg_pattern_replace_line_spans(const crg_pattern_t *p, crg_pat_scratch_t *s
     bool has_prev = false;
     size_t prev_end = 0;
     size_t span_cnt = 0;
+    bool use_glushkov_repl =
+        p->has_glushkov && (!crlf || !p->glushkov->has_dot) &&
+        (!p->glushkov->has_captures || !replacement_needs_subcaptures(replacement, repl_len)) &&
+        !bytes_has_non_ascii(line, line_len);
 
     while (search_from <= line_len) {
         crg_match_span_t span = {0, 0};
@@ -2940,18 +4682,12 @@ bool crg_pattern_replace_line_spans(const crg_pattern_t *p, crg_pat_scratch_t *s
         bool notempty = has_prev && (search_from == prev_end);
 
         for (int attempt = 0; attempt < 2; ++attempt) {
-            if (p->kind == CRG_PAT_REGEX || p->kind == CRG_PAT_REGEX_PREFILTER) {
+            if ((p->kind == CRG_PAT_REGEX || p->kind == CRG_PAT_REGEX_PREFILTER) &&
+                !use_glushkov_repl) {
                 bool run_re = true;
                 if (p->kind == CRG_PAT_REGEX_PREFILTER) {
-                    if (p->prefilter_is_teddy) {
-                        size_t ts = 0;
-                        size_t te = 0;
-                        run_re = crg_teddy_find(&p->teddy, line + search_from,
-                                                line_len - search_from, &ts, &te);
-                    } else {
-                        run_re = (crg_simd_find_lit(&p->lit_finder, line + search_from,
-                                                    line_len - search_from) != nullptr);
-                    }
+                    size_t hit_off = 0;
+                    run_re = prefilter_scan_buf(p, line, line_len, search_from, &hit_off);
                 }
                 if (run_re) {
                     matched = regex_exec_once(p, scratch, line, line_len, search_from, crlf,
@@ -3033,7 +4769,11 @@ bool crg_pattern_replace_match_ex(const crg_pattern_t *p, crg_pat_scratch_t *scr
     size_t gends[CRG_MAX_CAPTURES];
     size_t ngroups = 0;
 
-    if (p->kind == CRG_PAT_REGEX || p->kind == CRG_PAT_REGEX_PREFILTER) {
+    bool need_re = (p->kind == CRG_PAT_REGEX || p->kind == CRG_PAT_REGEX_PREFILTER) &&
+                   (!p->has_glushkov ||
+                    (p->glushkov->has_captures &&
+                     replacement_needs_subcaptures(replacement, repl_len)));
+    if (need_re) {
         crg_match_span_t span = {0, 0};
         if (regex_exec_once(p, scratch, line, line_len, match_span.start, crlf, false, &span,
                             gstarts, gends, &ngroups)) {

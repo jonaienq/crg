@@ -365,6 +365,14 @@ void crg_output_flush_file(crg_output_t *out, const char *data, size_t len, bool
     pthread_mutex_unlock(&out->mu);
 }
 
+void crg_output_flush_buf(crg_output_t *out, crg_buf_t *b, bool is_heading_block) {
+    if (b == nullptr || b->len == 0) {
+        return;
+    }
+    crg_output_flush_file(out, b->data, b->len, is_heading_block);
+    crg_buf_reset(b);
+}
+
 void crg_buf_append_path(crg_buf_t *b, const crg_config_t *cfg, const char *path, size_t path_len) {
     if (path_len == 0 || path == nullptr) {
         return;

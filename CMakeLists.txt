@@ -12,6 +12,8 @@ option(CRG_STATIC "Build a statically linked executable (static libpcre2-8.a)" O
 option(CRG_PGO_GENERATE "Build with PGO profile generation" OFF)
 set(CRG_PGO_USE "" CACHE FILEPATH "Path to merged PGO profdata file")
 option(CRG_ENABLE_BOLT "Emit ELF relocations (-Wl,--emit-relocs) for LLVM BOLT" OFF)
+option(CRG_ENABLE_LINUX_IO_URING "Enable Linux io_uring batched openat+read_fixed+close" OFF)
+option(CRG_MACOS_BULK_WALK "Use APFS getattrlistbulk in macOS walker" OFF)
 
 include(CheckCCompilerFlag)
 
@@ -156,6 +158,22 @@ if(CRG_ENABLE_BOLT)
         target_link_options(crg PRIVATE -Wl,--emit-relocs -Wl,-q)
     else()
         message(WARNING "CRG_ENABLE_BOLT is only supported on Linux ELF targets; ignoring")
+    endif()
+endif()
+
+if(CRG_ENABLE_LINUX_IO_URING)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(crg PRIVATE CRG_ENABLE_LINUX_IO_URING=1)
+    else()
+        message(WARNING "CRG_ENABLE_LINUX_IO_URING is only supported on Linux; ignoring")
+    endif()
+endif()
+
+if(CRG_MACOS_BULK_WALK)
+    if(APPLE)
+        target_compile_definitions(crg PRIVATE CRG_MACOS_BULK_WALK=1)
+    else()
+        message(WARNING "CRG_MACOS_BULK_WALK is only supported on macOS; ignoring")
     endif()
 endif()
 

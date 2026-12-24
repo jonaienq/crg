@@ -25,6 +25,10 @@
 #if defined(__APPLE__)
 #include <pthread/qos.h>
 #include <sys/sysctl.h>
+#if defined(CRG_MACOS_BULK_WALK) && CRG_MACOS_BULK_WALK
+#include <sys/attr.h>
+#include <sys/vnode.h>
+#endif
 extern ssize_t __getdirentries64(int fd, void *buf, size_t bufsize, off_t *position);
 // Private Darwin ulock syscalls (libSystem, stable ABI since macOS 10.12)
 constexpr uint32_t CRG_UL_COMPARE_AND_WAIT = 1u;
@@ -56,6 +60,20 @@ typedef struct {
 #define CRG_RESOLVE_NO_XDEV 0x01ULL
 #endif
 #include <sys/syscall.h>
+#if defined(CRG_ENABLE_LINUX_IO_URING) && CRG_ENABLE_LINUX_IO_URING
+#if defined(__has_include)
+#if __has_include(<linux/io_uring.h>) && defined(__NR_io_uring_setup) &&                           \
+    defined(__NR_io_uring_enter) && defined(__NR_io_uring_register)
+#include <linux/io_uring.h>
+#include <sys/mman.h>
+#include <sys/uio.h>
+#define CRG_USE_IO_URING 1
+#endif
+#endif
+#endif
+#ifndef CRG_USE_IO_URING
+#define CRG_USE_IO_URING 0
+#endif
 struct crg_linux_dirent64 {
     uint64_t d_ino;
     int64_t d_off;
@@ -217,6 +235,56 @@ typedef struct {
     bool is_explicit;
 } crg_collected_file_t;
 
+#if defined(__linux__) && CRG_USE_IO_URING
+constexpr uint32_t CRG_URING_BATCH = 16;
+constexpr uint32_t CRG_URING_ENTRIES = 64; // >= 3 * CRG_URING_BATCH (power of 2)
+constexpr size_t CRG_URING_BUF_SIZE = 65536;
+
+typedef enum : uint8_t {
+    CRG_URING_UNINIT = 0,
+    CRG_URING_READY = 1,
+    CRG_URING_FAILED = 2,
+} crg_uring_state_t;
+
+typedef struct {
+    uint32_t name_off;
+    uint32_t name_len;
+    uint32_t path_off;
+    uint32_t path_len;
+} crg_uring_item_t;
+
+typedef struct {
+    crg_uring_state_t state;
+    int fd;
+    void *sq_ring_ptr;
+    size_t sq_ring_sz;
+    void *cq_ring_ptr;
+    size_t cq_ring_sz;
+    struct io_uring_sqe *sqes;
+    size_t sqes_sz;
+    bool single_mmap;
+
+    _Atomic uint32_t *sq_head;
+    _Atomic uint32_t *sq_tail;
+    uint32_t *sq_array;
+    uint32_t sq_mask;
+    uint32_t sq_entries;
+
+    _Atomic uint32_t *cq_head;
+    _Atomic uint32_t *cq_tail;
+    struct io_uring_cqe *cqes;
+    uint32_t cq_mask;
+
+    char *buf_slab; // CRG_URING_BATCH * CRG_URING_BUF_SIZE page-aligned registered slab
+
+    crg_uring_item_t items[CRG_URING_BATCH];
+    uint32_t count;
+    char *str_buf;
+    size_t str_len;
+    size_t str_cap;
+} crg_uring_t;
+#endif
+
 struct crg_walk_ctx;
 
 // Cache-line-aligned per-worker state (zero false sharing across cores)
@@ -269,8 +337,12 @@ typedef struct {
     size_t collected_len;
     size_t collected_cap;
 
-    // Per-worker search state (reusable 64 KiB read_buf, out_buf, repl_buf, PCRE2 scratch)
+    // Per-worker search state (reusable 64 KiB read_buf, out_buf, batch_out, repl_buf, PCRE2 scratch)
     crg_search_worker_t sw;
+
+#if defined(__linux__) && CRG_USE_IO_URING
+    crg_uring_t uring;
+#endif
 } crg_worker_t;
 
 typedef struct crg_walk_ctx {
@@ -282,6 +354,9 @@ typedef struct crg_walk_ctx {
     crg_ignore_ctx_t **root_ictxs;
     size_t root_ictx_count;
 
+    size_t pat_min_len;
+    bool can_skip_short_files;
+    bool use_batch_out;
     bool need_prescan;
     bool skip_ignore_checks;
     bool skip_file_allowed;
@@ -290,6 +365,9 @@ typedef struct crg_walk_ctx {
 #if defined(__linux__)
     _Atomic int use_noatime;
     _Atomic int use_openat2;
+#if CRG_USE_IO_URING
+    _Atomic int uring_disabled;
+#endif
     bool linux_hybrid_affinity;
     cpu_set_t linux_pcore_mask;
     cpu_set_t linux_orig_mask;
@@ -750,10 +828,378 @@ CRG_INLINE void build_full_path(crg_worker_t *w, const char *dir_path, uint32_t 
     *out_len = total;
 }
 
-static void handle_entry(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_ignore_ctx_t *ictx,
-                         const crg_ignore_frame_t *frame, const char *dir_path,
-                         uint32_t dir_path_len, uint32_t rel_offset, bool can_visit_files,
-                         bool can_descend, const char *name, uint32_t nlen, unsigned char d_type) {
+#if defined(__linux__) && CRG_USE_IO_URING
+static void uring_destroy(crg_uring_t *u) {
+    if (u->sqes != nullptr) {
+        munmap(u->sqes, u->sqes_sz);
+        u->sqes = nullptr;
+    }
+    if (u->cq_ring_ptr != nullptr && !u->single_mmap) {
+        munmap(u->cq_ring_ptr, u->cq_ring_sz);
+        u->cq_ring_ptr = nullptr;
+    }
+    if (u->sq_ring_ptr != nullptr) {
+        munmap(u->sq_ring_ptr, u->sq_ring_sz);
+        u->sq_ring_ptr = nullptr;
+        u->cq_ring_ptr = nullptr;
+    }
+    if (u->fd >= 0) {
+        close(u->fd);
+        u->fd = -1;
+    }
+    free(u->buf_slab);
+    u->buf_slab = nullptr;
+    free(u->str_buf);
+    u->str_buf = nullptr;
+    u->str_len = 0;
+    u->str_cap = 0;
+    u->count = 0;
+}
+
+CRG_COLD static bool uring_try_init(crg_walk_ctx_t *ctx, crg_uring_t *u) {
+    if (atomic_load_explicit(&ctx->uring_disabled, memory_order_relaxed) != 0) {
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+
+    u->fd = -1;
+    struct io_uring_params params;
+    memset(&params, 0, sizeof(params));
+    uint32_t setup_flags = 0;
+#ifdef IORING_SETUP_SINGLE_ISSUER
+    setup_flags |= IORING_SETUP_SINGLE_ISSUER;
+#endif
+#ifdef IORING_SETUP_DEFER_TASKRUN
+    setup_flags |= IORING_SETUP_DEFER_TASKRUN;
+#endif
+    params.flags = setup_flags;
+
+    long rfd = syscall(__NR_io_uring_setup, CRG_URING_ENTRIES, &params);
+    if (rfd < 0 && errno == EINVAL && setup_flags != 0) {
+        memset(&params, 0, sizeof(params));
+        rfd = syscall(__NR_io_uring_setup, CRG_URING_ENTRIES, &params);
+    }
+    if (rfd < 0) {
+        if (errno == ENOSYS || errno == EPERM || errno == EACCES) {
+            atomic_store_explicit(&ctx->uring_disabled, 1, memory_order_relaxed);
+        }
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+    u->fd = (int)rfd;
+
+    size_t sring_sz = (size_t)params.sq_off.array + (size_t)params.sq_entries * sizeof(uint32_t);
+    size_t cring_sz =
+        (size_t)params.cq_off.cqes + (size_t)params.cq_entries * sizeof(struct io_uring_cqe);
+    u->single_mmap = (params.features & IORING_FEAT_SINGLE_MMAP) != 0;
+    if (u->single_mmap && cring_sz > sring_sz) {
+        sring_sz = cring_sz;
+    }
+
+    void *sq_ptr = mmap(nullptr, sring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, u->fd,
+                        IORING_OFF_SQ_RING);
+    if (sq_ptr == MAP_FAILED) {
+        uring_destroy(u);
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+    u->sq_ring_ptr = sq_ptr;
+    u->sq_ring_sz = sring_sz;
+
+    if (u->single_mmap) {
+        u->cq_ring_ptr = sq_ptr;
+        u->cq_ring_sz = sring_sz;
+    } else {
+        void *cq_ptr = mmap(nullptr, cring_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                            u->fd, IORING_OFF_CQ_RING);
+        if (cq_ptr == MAP_FAILED) {
+            uring_destroy(u);
+            u->state = CRG_URING_FAILED;
+            return false;
+        }
+        u->cq_ring_ptr = cq_ptr;
+        u->cq_ring_sz = cring_sz;
+    }
+
+    size_t sqes_sz = (size_t)params.sq_entries * sizeof(struct io_uring_sqe);
+    void *sqes_ptr = mmap(nullptr, sqes_sz, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE,
+                          u->fd, IORING_OFF_SQES);
+    if (sqes_ptr == MAP_FAILED) {
+        uring_destroy(u);
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+    u->sqes = (struct io_uring_sqe *)sqes_ptr;
+    u->sqes_sz = sqes_sz;
+
+    char *sq_base = (char *)u->sq_ring_ptr;
+    char *cq_base = (char *)u->cq_ring_ptr;
+    u->sq_head = (_Atomic uint32_t *)(sq_base + params.sq_off.head);
+    u->sq_tail = (_Atomic uint32_t *)(sq_base + params.sq_off.tail);
+    u->sq_array = (uint32_t *)(sq_base + params.sq_off.array);
+    u->sq_mask = *(uint32_t *)(sq_base + params.sq_off.ring_mask);
+    u->sq_entries = params.sq_entries;
+
+    u->cq_head = (_Atomic uint32_t *)(cq_base + params.cq_off.head);
+    u->cq_tail = (_Atomic uint32_t *)(cq_base + params.cq_off.tail);
+    u->cqes = (struct io_uring_cqe *)(cq_base + params.cq_off.cqes);
+    u->cq_mask = *(uint32_t *)(cq_base + params.cq_off.ring_mask);
+
+    for (uint32_t i = 0; i < u->sq_entries; ++i) {
+        u->sq_array[i] = i;
+    }
+
+    // Register 16 x 64 KiB page-aligned buffers
+    void *slab = nullptr;
+    if (posix_memalign(&slab, CRG_PAGE_SIZE, (size_t)CRG_URING_BATCH * CRG_URING_BUF_SIZE) != 0 ||
+        slab == nullptr) {
+        uring_destroy(u);
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+    u->buf_slab = (char *)slab;
+
+    struct iovec iovs[CRG_URING_BATCH];
+    for (uint32_t i = 0; i < CRG_URING_BATCH; ++i) {
+        iovs[i].iov_base = u->buf_slab + (size_t)i * CRG_URING_BUF_SIZE;
+        iovs[i].iov_len = CRG_URING_BUF_SIZE;
+    }
+    if (syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_BUFFERS, iovs, CRG_URING_BATCH) !=
+        0) {
+        uring_destroy(u);
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+
+    // Register 16 sparse fixed file slots (fallback to IORING_REGISTER_FILES with -1s)
+    bool files_ok = false;
+#if defined(IORING_REGISTER_FILES_SPARSE) && defined(IORING_RSRC_REGISTER_SPARSE)
+    {
+        struct io_uring_rsrc_register reg;
+        memset(&reg, 0, sizeof(reg));
+        reg.nr = CRG_URING_BATCH;
+        reg.flags = IORING_RSRC_REGISTER_SPARSE;
+        if (syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_FILES_SPARSE, &reg,
+                    sizeof(reg)) == 0) {
+            files_ok = true;
+        }
+    }
+#endif
+    if (!files_ok) {
+        int empty_fds[CRG_URING_BATCH];
+        for (uint32_t i = 0; i < CRG_URING_BATCH; ++i) {
+            empty_fds[i] = -1;
+        }
+        if (syscall(__NR_io_uring_register, u->fd, IORING_REGISTER_FILES, empty_fds,
+                    CRG_URING_BATCH) == 0) {
+            files_ok = true;
+        }
+    }
+    if (!files_ok) {
+        uring_destroy(u);
+        u->state = CRG_URING_FAILED;
+        return false;
+    }
+
+    u->state = CRG_URING_READY;
+    return true;
+}
+
+static void uring_flush_batch(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd) {
+    crg_uring_t *u = &w->uring;
+    uint32_t batch = u->count;
+    if (batch == 0) {
+        return;
+    }
+
+    const crg_config_t *cfg = ctx->cfg;
+    if (CRG_UNLIKELY(!cfg->stats &&
+                     atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+        u->count = 0;
+        u->str_len = 0;
+        return;
+    }
+
+    uint32_t tail = atomic_load_explicit(u->sq_tail, memory_order_relaxed);
+    for (uint32_t i = 0; i < batch; ++i) {
+        const char *name = u->str_buf + u->items[i].name_off;
+        uint32_t slot = i;
+
+        // SQE 0: OPENAT into fixed file slot (slot + 1)
+        struct io_uring_sqe *s0 = &u->sqes[tail & u->sq_mask];
+        memset(s0, 0, sizeof(*s0));
+        s0->opcode = IORING_OP_OPENAT;
+        s0->flags = IOSQE_IO_LINK;
+        s0->fd = dirfd;
+        s0->addr = (uint64_t)(uintptr_t)name;
+        s0->open_flags = (uint32_t)(O_RDONLY | O_CLOEXEC);
+        s0->file_index = slot + 1u;
+        s0->user_data = ((uint64_t)i << 2) | 0ULL;
+        u->sq_array[tail & u->sq_mask] = tail & u->sq_mask;
+        tail++;
+
+        // SQE 1: READ_FIXED from fixed file slot into registered buffer i (hardlink to CLOSE)
+        struct io_uring_sqe *s1 = &u->sqes[tail & u->sq_mask];
+        memset(s1, 0, sizeof(*s1));
+        s1->opcode = IORING_OP_READ_FIXED;
+        s1->flags = IOSQE_FIXED_FILE | IOSQE_IO_HARDLINK;
+        s1->fd = (int32_t)slot;
+        s1->addr = (uint64_t)(uintptr_t)(u->buf_slab + (size_t)i * CRG_URING_BUF_SIZE);
+        s1->len = (uint32_t)CRG_URING_BUF_SIZE;
+        s1->off = 0;
+        s1->buf_index = (uint16_t)i;
+        s1->user_data = ((uint64_t)i << 2) | 1ULL;
+        u->sq_array[tail & u->sq_mask] = tail & u->sq_mask;
+        tail++;
+
+        // SQE 2: CLOSE fixed file slot (slot + 1)
+        struct io_uring_sqe *s2 = &u->sqes[tail & u->sq_mask];
+        memset(s2, 0, sizeof(*s2));
+        s2->opcode = IORING_OP_CLOSE;
+        s2->flags = 0;
+        s2->fd = 0;
+        s2->file_index = slot + 1u;
+        s2->user_data = ((uint64_t)i << 2) | 2ULL;
+        u->sq_array[tail & u->sq_mask] = tail & u->sq_mask;
+        tail++;
+    }
+
+    atomic_store_explicit(u->sq_tail, tail, memory_order_release);
+
+    uint32_t total_ops = batch * 3u;
+    uint32_t pending_submit = total_ops;
+    uint32_t completed = 0;
+    int32_t open_res[CRG_URING_BATCH];
+    int32_t read_res[CRG_URING_BATCH];
+    for (uint32_t i = 0; i < batch; ++i) {
+        open_res[i] = -EIO;
+        read_res[i] = -EIO;
+    }
+
+    bool ring_broken = false;
+    while (completed < total_ops) {
+        uint32_t need = total_ops - completed;
+        long ret = syscall(__NR_io_uring_enter, (unsigned int)u->fd, pending_submit, need,
+                           (unsigned int)IORING_ENTER_GETEVENTS, (const void *)nullptr, (size_t)0);
+        if (ret < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ring_broken = true;
+            break;
+        }
+        if ((uint32_t)ret >= pending_submit) {
+            pending_submit = 0;
+        } else {
+            pending_submit -= (uint32_t)ret;
+        }
+
+        uint32_t cq_head = atomic_load_explicit(u->cq_head, memory_order_relaxed);
+        uint32_t cq_tail = atomic_load_explicit(u->cq_tail, memory_order_acquire);
+        while (cq_head != cq_tail) {
+            const struct io_uring_cqe *cqe = &u->cqes[cq_head & u->cq_mask];
+            uint64_t ud = cqe->user_data;
+            uint32_t idx = (uint32_t)(ud >> 2);
+            uint32_t stage = (uint32_t)(ud & 3u);
+            if (idx < batch) {
+                if (stage == 0u) {
+                    open_res[idx] = cqe->res;
+                } else if (stage == 1u) {
+                    read_res[idx] = cqe->res;
+                }
+            }
+            cq_head++;
+            completed++;
+        }
+        atomic_store_explicit(u->cq_head, cq_head, memory_order_release);
+    }
+
+    _Atomic uint8_t local_stop = 0;
+    _Atomic uint8_t *sf = cfg->stats ? &local_stop : ctx->stop_flag;
+
+    if (CRG_UNLIKELY(ring_broken)) {
+        for (uint32_t i = 0; i < batch; ++i) {
+            if (CRG_UNLIKELY(atomic_load_explicit(sf, memory_order_relaxed) != 0)) {
+                break;
+            }
+            const char *name = u->str_buf + u->items[i].name_off;
+            const char *full_path = u->str_buf + u->items[i].path_off;
+            crg_search_file_at(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path,
+                               u->items[i].path_len, false, sf);
+        }
+        uring_destroy(u);
+        u->state = CRG_URING_FAILED;
+        return;
+    }
+
+    for (uint32_t i = 0; i < batch; ++i) {
+        if (CRG_UNLIKELY(atomic_load_explicit(sf, memory_order_relaxed) != 0)) {
+            break;
+        }
+        const char *full_path = u->str_buf + u->items[i].path_off;
+        size_t full_len = u->items[i].path_len;
+        if (CRG_LIKELY(open_res[i] == 0 && read_res[i] >= 0 &&
+                       (size_t)read_res[i] < CRG_URING_BUF_SIZE)) {
+            const char *fbuf = u->buf_slab + (size_t)i * CRG_URING_BUF_SIZE;
+            crg_search_buffer(cfg, ctx->pat, ctx->out, &w->sw, fbuf, (size_t)read_res[i],
+                              full_path, full_len, false, sf);
+        } else {
+            const char *name = u->str_buf + u->items[i].name_off;
+            crg_search_file_at(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path, full_len,
+                               false, sf);
+        }
+    }
+
+    u->count = 0;
+    u->str_len = 0;
+}
+
+static bool uring_enqueue_file(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, const char *name,
+                               uint32_t nlen, const char *full_path, size_t full_len) {
+    crg_uring_t *u = &w->uring;
+    if (CRG_UNLIKELY(u->state == CRG_URING_UNINIT)) {
+        if (!uring_try_init(ctx, u)) {
+            return false;
+        }
+    }
+    if (CRG_UNLIKELY(u->state != CRG_URING_READY)) {
+        return false;
+    }
+
+    size_t need = u->str_len + (size_t)nlen + 1u + full_len + 1u;
+    if (CRG_UNLIKELY(!ensure_buf(&u->str_buf, &u->str_cap, need))) {
+        return false;
+    }
+
+    uint32_t name_off = (uint32_t)u->str_len;
+    memcpy(u->str_buf + name_off, name, nlen);
+    u->str_buf[name_off + nlen] = '\0';
+    u->str_len += (size_t)nlen + 1u;
+
+    uint32_t path_off = (uint32_t)u->str_len;
+    memcpy(u->str_buf + path_off, full_path, full_len);
+    u->str_buf[path_off + full_len] = '\0';
+    u->str_len += full_len + 1u;
+
+    u->items[u->count++] = (crg_uring_item_t){
+        .name_off = name_off,
+        .name_len = nlen,
+        .path_off = path_off,
+        .path_len = (uint32_t)full_len,
+    };
+
+    if (u->count == CRG_URING_BATCH) {
+        uring_flush_batch(ctx, w, dirfd);
+    }
+    return true;
+}
+#endif
+
+static void handle_entry_ex(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
+                            crg_ignore_ctx_t *ictx, const crg_ignore_frame_t *frame,
+                            const char *dir_path, uint32_t dir_path_len, uint32_t rel_offset,
+                            bool can_visit_files, bool can_descend, const char *name, uint32_t nlen,
+                            unsigned char d_type, bool has_known_size, uint64_t known_size) {
     if (CRG_UNLIKELY(nlen == 0 || is_dot_or_dotdot(name, nlen))) {
         return;
     }
@@ -850,6 +1296,21 @@ static void handle_entry(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_ig
         return;
     }
 
+    if (!has_known_size && have_stat && entry_st.st_size >= 0) {
+        has_known_size = true;
+        known_size = (uint64_t)entry_st.st_size;
+    }
+
+    // Zero-syscall pre-open file-size pruning (APFS getattrlistbulk / symlink stat)
+    if (has_known_size) {
+        if (cfg->max_filesize > 0 && known_size > cfg->max_filesize) {
+            return;
+        }
+        if (ctx->can_skip_short_files && known_size < ctx->pat_min_len) {
+            return;
+        }
+    }
+
     const char *full_path = nullptr;
     size_t full_len = 0;
     build_full_path(w, dir_path, dir_path_len, name, nlen, &full_path, &full_len);
@@ -876,7 +1337,7 @@ static void handle_entry(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_ig
     bool do_sort = (smode != CRG_SORT_NONE);
     bool need_time_stat =
         (smode == CRG_SORT_MODIFIED || smode == CRG_SORT_ACCESSED || smode == CRG_SORT_CREATED);
-    bool need_size_stat = (cfg->max_filesize > 0 && (cfg->list_files || do_sort));
+    bool need_size_stat = (!has_known_size && cfg->max_filesize > 0 && (cfg->list_files || do_sort));
 
     if (CRG_UNLIKELY(need_time_stat || need_size_stat)) {
         if (!have_stat) {
@@ -913,18 +1374,36 @@ static void handle_entry(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_ig
             }
             return;
         }
-        crg_fmt_path_line(&w->sw.out_buf, cfg, full_path, full_len);
-        if (CRG_UNLIKELY(w->sw.out_buf.len >= 32768)) {
-            crg_output_flush_file(ctx->out, w->sw.out_buf.data, w->sw.out_buf.len, false);
-            crg_buf_reset(&w->sw.out_buf);
+        crg_fmt_path_line(&w->sw.batch_out, cfg, full_path, full_len);
+        if (CRG_UNLIKELY(w->sw.batch_out.len >= CRG_BATCH_OUT_THRESHOLD)) {
+            crg_output_flush_buf(ctx->out, &w->sw.batch_out, false);
         }
         return;
     }
 
+#if defined(__linux__) && CRG_USE_IO_URING
+    if (CRG_LIKELY(cfg->max_filesize == 0 && cfg->mmap_mode != CRG_MMAP_ALWAYS &&
+                   !(cfg->has_max_count && cfg->max_count == 0) &&
+                   (!has_known_size || known_size < CRG_URING_BUF_SIZE))) {
+        if (uring_enqueue_file(ctx, w, dirfd, name, nlen, full_path, full_len)) {
+            return;
+        }
+    }
+#endif
+
     _Atomic uint8_t local_stop = 0;
     _Atomic uint8_t *sf = cfg->stats ? &local_stop : ctx->stop_flag;
-    crg_search_file_at(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path, full_len, false,
-                       sf);
+    crg_search_file_at_sized(cfg, ctx->pat, ctx->out, &w->sw, dirfd, name, full_path, full_len,
+                             false, known_size, has_known_size, sf);
+}
+
+CRG_INLINE void handle_entry(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
+                             crg_ignore_ctx_t *ictx, const crg_ignore_frame_t *frame,
+                             const char *dir_path, uint32_t dir_path_len, uint32_t rel_offset,
+                             bool can_visit_files, bool can_descend, const char *name,
+                             uint32_t nlen, unsigned char d_type) {
+    handle_entry_ex(ctx, w, dirfd, ictx, frame, dir_path, dir_path_len, rel_offset, can_visit_files,
+                    can_descend, name, nlen, d_type, false, 0);
 }
 
 // -----------------------------------------------------------------------------
@@ -1067,6 +1546,270 @@ static void read_dir_darwin(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg
                        dir_path, dir_path_len, rel_offset, can_visit_files, can_descend);
 }
 
+#if defined(CRG_MACOS_BULK_WALK) && CRG_MACOS_BULK_WALK
+
+static size_t parse_darwin_bulk_chunk(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
+                                      crg_ignore_ctx_t *ictx, const crg_ignore_frame_t *frame,
+                                      const char *buf, size_t buf_cap, int entry_count,
+                                      bool prescan_only, crg_prescan_t *ps, const char *dir_path,
+                                      uint32_t dir_path_len, uint32_t rel_offset,
+                                      bool can_visit_files, bool can_descend) {
+    size_t off = 0;
+    for (int i = 0; i < entry_count; ++i) {
+        if (CRG_UNLIKELY(off + sizeof(uint32_t) > buf_cap)) {
+            break;
+        }
+        uint32_t entry_len = 0;
+        memcpy(&entry_len, buf + off, sizeof(entry_len));
+        if (CRG_UNLIKELY(entry_len < sizeof(uint32_t) || off + entry_len > buf_cap)) {
+            break;
+        }
+
+        const char *entry_start = buf + off;
+        const char *entry_end = entry_start + entry_len;
+        const char *p = entry_start + sizeof(uint32_t);
+        off += entry_len;
+
+        if (CRG_UNLIKELY(p + sizeof(attribute_set_t) > entry_end)) {
+            continue;
+        }
+        attribute_set_t returned;
+        memcpy(&returned, p, sizeof(returned));
+        p += sizeof(returned);
+
+        const char *name = nullptr;
+        uint32_t nlen = 0;
+        if (CRG_LIKELY((returned.commonattr & ATTR_CMN_NAME) != 0)) {
+            if (CRG_UNLIKELY(p + sizeof(attrreference_t) > entry_end)) {
+                continue;
+            }
+            const char *ref_pos = p;
+            attrreference_t nref;
+            memcpy(&nref, p, sizeof(nref));
+            p += sizeof(nref);
+            if (nref.attr_dataoffset >= 0 && nref.attr_length > 0) {
+                const char *np = ref_pos + nref.attr_dataoffset;
+                if (np >= entry_start && np + nref.attr_length <= entry_end) {
+                    name = np;
+                    nlen = nref.attr_length;
+                    if (nlen > 0 && name[nlen - 1] == '\0') {
+                        nlen--;
+                    }
+                }
+            }
+        }
+        if (CRG_UNLIKELY(name == nullptr || nlen == 0)) {
+            continue;
+        }
+
+        if (prescan_only) {
+            if (CRG_UNLIKELY(name[0] == '.')) {
+                prescan_check_name(name, nlen, ps);
+            }
+            continue;
+        }
+
+        if (CRG_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+            return off;
+        }
+
+        unsigned char d_type = DT_UNKNOWN;
+        if (CRG_LIKELY((returned.commonattr & ATTR_CMN_OBJTYPE) != 0)) {
+            if (CRG_UNLIKELY(p + sizeof(fsobj_type_t) > entry_end)) {
+                continue;
+            }
+            fsobj_type_t objtype = VNON;
+            memcpy(&objtype, p, sizeof(objtype));
+            p += sizeof(objtype);
+            if (objtype == VREG) {
+                d_type = DT_REG;
+            } else if (objtype == VDIR) {
+                d_type = DT_DIR;
+            } else if (objtype == VLNK) {
+                d_type = DT_LNK;
+            } else {
+                continue;
+            }
+        }
+
+        uint32_t cmn_flags = 0;
+        bool has_flags = (returned.commonattr & ATTR_CMN_FLAGS) != 0;
+        if (has_flags) {
+            if (CRG_UNLIKELY(p + sizeof(cmn_flags) > entry_end)) {
+                continue;
+            }
+            memcpy(&cmn_flags, p, sizeof(cmn_flags));
+            p += sizeof(cmn_flags);
+        }
+
+        uint32_t dir_entrycount = 0;
+        bool has_entrycount = (returned.dirattr & ATTR_DIR_ENTRYCOUNT) != 0;
+        if (has_entrycount) {
+            if (CRG_UNLIKELY(p + sizeof(dir_entrycount) > entry_end)) {
+                continue;
+            }
+            memcpy(&dir_entrycount, p, sizeof(dir_entrycount));
+            p += sizeof(dir_entrycount);
+        }
+
+        uint32_t dir_mountstatus = 0;
+        bool has_mountstatus = (returned.dirattr & ATTR_DIR_MOUNTSTATUS) != 0;
+        if (has_mountstatus) {
+            if (CRG_UNLIKELY(p + sizeof(dir_mountstatus) > entry_end)) {
+                continue;
+            }
+            memcpy(&dir_mountstatus, p, sizeof(dir_mountstatus));
+            p += sizeof(dir_mountstatus);
+        }
+
+        off_t file_datalength = 0;
+        bool has_datalength = (returned.fileattr & ATTR_FILE_DATALENGTH) != 0;
+        if (has_datalength) {
+            if (CRG_UNLIKELY(p + sizeof(file_datalength) > entry_end)) {
+                continue;
+            }
+            memcpy(&file_datalength, p, sizeof(file_datalength));
+            p += sizeof(file_datalength);
+        }
+
+        // Skip empty directories without openat/read/close (hardened against firmlinks & mountpoints)
+        if (d_type == DT_DIR && has_entrycount && dir_entrycount == 0 && has_flags &&
+            has_mountstatus && (cmn_flags & SF_FIRMLINK) == 0 &&
+            (dir_mountstatus & DIR_MNTSTATUS_MNTPOINT) == 0 && !ctx->cfg->show_errors) {
+            continue;
+        }
+
+        bool has_sz = (d_type == DT_REG && has_datalength && file_datalength >= 0);
+        uint64_t sz = has_sz ? (uint64_t)file_datalength : 0;
+        handle_entry_ex(ctx, w, dirfd, ictx, frame, dir_path, dir_path_len, rel_offset,
+                        can_visit_files, can_descend, name, nlen, d_type, has_sz, sz);
+    }
+    return off;
+}
+
+static void read_dir_darwin_bulk(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
+                                 crg_ignore_ctx_t *ictx, const char *dir_path,
+                                 uint32_t dir_path_len, uint32_t rel_offset, bool can_visit_files,
+                                 bool can_descend, crg_ignore_frame_t **frame_io) {
+    struct attrlist alist;
+    memset(&alist, 0, sizeof(alist));
+    alist.bitmapcount = ATTR_BIT_MAP_COUNT;
+    alist.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_NAME | ATTR_CMN_OBJTYPE | ATTR_CMN_FLAGS;
+    alist.dirattr = ATTR_DIR_ENTRYCOUNT | ATTR_DIR_MOUNTSTATUS;
+    alist.fileattr = ATTR_FILE_DATALENGTH;
+
+    if (!ctx->need_prescan) {
+        uint32_t chunks = 0;
+        for (;;) {
+            if (CRG_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+                return;
+            }
+            int cnt = getattrlistbulk(dirfd, &alist, w->dir_buf, w->dir_buf_cap, 0);
+            if (cnt < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                if (chunks == 0) {
+                    read_dir_darwin(ctx, w, dirfd, ictx, dir_path, dir_path_len, rel_offset,
+                                    can_visit_files, can_descend, frame_io);
+                }
+                return;
+            }
+            if (cnt == 0) {
+                return;
+            }
+            (void)parse_darwin_bulk_chunk(ctx, w, dirfd, ictx, *frame_io, w->dir_buf,
+                                          w->dir_buf_cap, cnt, false, nullptr, dir_path,
+                                          dir_path_len, rel_offset, can_visit_files, can_descend);
+            chunks++;
+            if (CRG_UNLIKELY(chunks == 2u)) {
+                maybe_promote_dir_buf(&w->dir_buf, &w->dir_buf_cap);
+            }
+        }
+    }
+
+    crg_prescan_t ps = {0};
+    int c1 = 0;
+    for (;;) {
+        c1 = getattrlistbulk(dirfd, &alist, w->dir_buf, w->dir_buf_cap, 0);
+        if (c1 < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+    if (c1 < 0) {
+        read_dir_darwin(ctx, w, dirfd, ictx, dir_path, dir_path_len, rel_offset, can_visit_files,
+                        can_descend, frame_io);
+        return;
+    }
+    if (c1 == 0) {
+        return;
+    }
+
+    size_t b1 = parse_darwin_bulk_chunk(ctx, w, dirfd, ictx, nullptr, w->dir_buf, w->dir_buf_cap,
+                                        c1, true, &ps, nullptr, 0, 0, false, false);
+
+    if (CRG_UNLIKELY(!ensure_dir_buf(&w->dir_buf2, &w->dir_buf2_cap))) {
+        return;
+    }
+
+    int c2 = 0;
+    for (;;) {
+        c2 = getattrlistbulk(dirfd, &alist, w->dir_buf2, w->dir_buf2_cap, 0);
+        if (c2 < 0 && errno == EINTR) {
+            continue;
+        }
+        break;
+    }
+
+    const char *final_buf = w->dir_buf;
+    size_t final_bytes = b1;
+    int total_entries = c1;
+
+    if (CRG_UNLIKELY(c2 > 0)) {
+        size_t b2 = parse_darwin_bulk_chunk(ctx, w, dirfd, ictx, nullptr, w->dir_buf2,
+                                            w->dir_buf2_cap, c2, true, &ps, nullptr, 0, 0, false,
+                                            false);
+        size_t used = b1 + b2;
+        if (!ensure_buf(&w->big_dir_buf, &w->big_dir_cap, used)) {
+            return;
+        }
+        memcpy(w->big_dir_buf, w->dir_buf, b1);
+        memcpy(w->big_dir_buf + b1, w->dir_buf2, b2);
+        total_entries += c2;
+
+        for (;;) {
+            int cn = getattrlistbulk(dirfd, &alist, w->dir_buf2, w->dir_buf2_cap, 0);
+            if (cn < 0 && errno == EINTR) {
+                continue;
+            }
+            if (cn <= 0) {
+                break;
+            }
+            size_t bn = parse_darwin_bulk_chunk(ctx, w, dirfd, ictx, nullptr, w->dir_buf2,
+                                                w->dir_buf2_cap, cn, true, &ps, nullptr, 0, 0,
+                                                false, false);
+            if (!ensure_buf(&w->big_dir_buf, &w->big_dir_cap, used + bn)) {
+                return;
+            }
+            memcpy(w->big_dir_buf + used, w->dir_buf2, bn);
+            used += bn;
+            total_entries += cn;
+            maybe_promote_dir_buf(&w->dir_buf, &w->dir_buf_cap);
+            maybe_promote_dir_buf(&w->dir_buf2, &w->dir_buf2_cap);
+        }
+        final_buf = w->big_dir_buf;
+        final_bytes = used;
+    }
+
+    apply_prescan_ignore_frame(ctx, ictx, dirfd, dir_path, dir_path_len, rel_offset, &ps, frame_io);
+
+    (void)parse_darwin_bulk_chunk(ctx, w, dirfd, ictx, *frame_io, final_buf, final_bytes,
+                                  total_entries, false, nullptr, dir_path, dir_path_len, rel_offset,
+                                  can_visit_files, can_descend);
+}
+#endif
+
 #elif defined(__linux__)
 
 static void parse_linux_chunk(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd,
@@ -1114,6 +1857,10 @@ static void read_dir_linux(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_
     if (!ctx->need_prescan) {
         for (;;) {
             if (CRG_UNLIKELY(atomic_load_explicit(ctx->stop_flag, memory_order_relaxed) != 0)) {
+#if CRG_USE_IO_URING
+                w->uring.count = 0;
+                w->uring.str_len = 0;
+#endif
                 return;
             }
             long n = syscall(SYS_getdents64, dirfd, w->dir_buf, w->dir_buf_cap);
@@ -1121,6 +1868,9 @@ static void read_dir_linux(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_
                 if (n < 0 && errno == EINTR) {
                     continue;
                 }
+#if CRG_USE_IO_URING
+                uring_flush_batch(ctx, w, dirfd);
+#endif
                 return;
             }
             parse_linux_chunk(ctx, w, dirfd, ictx, *frame_io, w->dir_buf, (size_t)n, false, nullptr,
@@ -1193,6 +1943,9 @@ static void read_dir_linux(crg_walk_ctx_t *ctx, crg_worker_t *w, int dirfd, crg_
 
     parse_linux_chunk(ctx, w, dirfd, ictx, *frame_io, final_buf, total_bytes, false, nullptr,
                       dir_path, dir_path_len, rel_offset, can_visit_files, can_descend);
+#if CRG_USE_IO_URING
+    uring_flush_batch(ctx, w, dirfd);
+#endif
 }
 
 #else
@@ -1530,8 +2283,13 @@ static void process_job(crg_walk_ctx_t *ctx, crg_worker_t *w, crg_dir_job_t *job
         w->sub_names_len = 0;
 
 #if defined(__APPLE__)
+#if defined(CRG_MACOS_BULK_WALK) && CRG_MACOS_BULK_WALK
+        read_dir_darwin_bulk(ctx, w, dirfd, ictx, w->cur_path, path_len, rel_offset,
+                             can_visit_files, can_descend, &frame);
+#else
         read_dir_darwin(ctx, w, dirfd, ictx, w->cur_path, path_len, rel_offset, can_visit_files,
                         can_descend, &frame);
+#endif
 #elif defined(__linux__)
         read_dir_linux(ctx, w, dirfd, ictx, w->cur_path, path_len, rel_offset, can_visit_files,
                        can_descend, &frame);
@@ -1818,12 +2576,8 @@ static void *worker_main(void *arg) {
         }
     }
 
-    // Flush any buffered --files output
-    if (ctx->cfg->list_files && effective_sort_mode(ctx->cfg) == CRG_SORT_NONE &&
-        w->sw.out_buf.len > 0) {
-        crg_output_flush_file(ctx->out, w->sw.out_buf.data, w->sw.out_buf.len, false);
-        crg_buf_reset(&w->sw.out_buf);
-    }
+    // Flush any per-worker batched tiny output (--files / -l / -c / --files-without-match)
+    crg_search_worker_flush(&w->sw, ctx->out);
 
     return nullptr;
 }
@@ -1837,6 +2591,9 @@ static bool worker_init(crg_worker_t *w, crg_walk_ctx_t *ctx, uint32_t id, bool 
     w->ctx = ctx;
     w->id = id;
     w->rng_state = (id + 1u) * 0x9e3779b9u + 0x85ebca6bu;
+#if defined(__linux__) && CRG_USE_IO_URING
+    w->uring.fd = -1;
+#endif
 
     if (ctx->cfg->follow_symlinks || effective_sort_mode(ctx->cfg) != CRG_SORT_NONE) {
         crg_arena_init(&w->arena, CRG_ARENA_BLOCK_SIZE);
@@ -1852,6 +2609,7 @@ static bool worker_init(crg_worker_t *w, crg_walk_ctx_t *ctx, uint32_t id, bool 
         }
         return false;
     }
+    w->sw.use_batch_out = ctx->use_batch_out;
 
     return true;
 }
@@ -1896,6 +2654,9 @@ static void worker_destroy(crg_worker_t *w, bool parallel) {
     free(w->subs);
     free(w->sub_names);
     free(w->collected);
+#if defined(__linux__) && CRG_USE_IO_URING
+    uring_destroy(&w->uring);
+#endif
     crg_search_worker_destroy(&w->sw);
     crg_arena_destroy(&w->arena);
 }
@@ -2268,7 +3029,8 @@ static int cmp_collected_time_rev(const void *a, const void *b) {
 
 static void search_explicit_file(const crg_config_t *cfg, const crg_pattern_t *pat,
                                  crg_output_t *out, crg_search_worker_t *sw, const char *path,
-                                 size_t path_len, mode_t mode, _Atomic uint8_t *stop_flag) {
+                                 size_t path_len, mode_t mode, uint64_t known_size,
+                                 bool has_known_size, _Atomic uint8_t *stop_flag) {
     if (cfg->list_files) {
         atomic_store_explicit(&out->found_any, 1, memory_order_relaxed);
         if (cfg->quiet) {
@@ -2277,15 +3039,23 @@ static void search_explicit_file(const crg_config_t *cfg, const crg_pattern_t *p
             }
             return;
         }
-        crg_buf_reset(&sw->out_buf);
-        crg_fmt_path_line(&sw->out_buf, cfg, path, path_len);
-        crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+        if (sw->use_batch_out) {
+            crg_fmt_path_line(&sw->batch_out, cfg, path, path_len);
+            if (CRG_UNLIKELY(sw->batch_out.len >= CRG_BATCH_OUT_THRESHOLD)) {
+                crg_output_flush_buf(out, &sw->batch_out, false);
+            }
+        } else {
+            crg_buf_reset(&sw->out_buf);
+            crg_fmt_path_line(&sw->out_buf, cfg, path, path_len);
+            crg_output_flush_file(out, sw->out_buf.data, sw->out_buf.len, false);
+        }
         return;
     }
     _Atomic uint8_t local_stop = 0;
     _Atomic uint8_t *sf = cfg->stats ? &local_stop : stop_flag;
     if (S_ISREG(mode)) {
-        crg_search_file_at(cfg, pat, out, sw, AT_FDCWD, path, path, path_len, true, sf);
+        crg_search_file_at_sized(cfg, pat, out, sw, AT_FDCWD, path, path, path_len, true,
+                                 known_size, has_known_size, sf);
     } else {
         int fd = open(path, O_RDONLY | O_CLOEXEC);
         if (fd < 0) {
@@ -2315,7 +3085,7 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
         return 0;
     }
 
-    // Fast path 2: single explicit non-directory file or "-" (zero extra threads)
+    // Fast path 2: single explicit non-directory file or "-" (zero extra threads, except >= 8 MiB parallel)
     if (cfg->path_count == 1) {
         const char *raw_path = cfg->paths[0];
         if (strcmp(raw_path, "-") == 0) {
@@ -2350,8 +3120,10 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
             }
             crg_search_worker_t sw;
             (void)crg_search_worker_init(&sw, pat);
+            bool has_sz = S_ISREG(st.st_mode) && st.st_size >= 0;
+            uint64_t sz = has_sz ? (uint64_t)st.st_size : 0;
             search_explicit_file(&local_cfg, pat, out, &sw, raw_path, strlen(raw_path), st.st_mode,
-                                 stop_flag);
+                                 sz, has_sz, stop_flag);
             crg_search_worker_destroy(&sw);
             return 0;
         }
@@ -2365,6 +3137,17 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
     ctx.out = out;
     ctx.stop_flag = stop_flag;
 
+    crg_sort_mode_t smode = effective_sort_mode(cfg);
+    bool do_sort = (smode != CRG_SORT_NONE);
+
+    ctx.pat_min_len = (pat != nullptr) ? crg_pattern_min_len(pat) : 0;
+    ctx.can_skip_short_files = (ctx.pat_min_len > 0) && !cfg->invert_match && !cfg->passthru &&
+                               !cfg->files_without_match && !cfg->include_zero &&
+                               !cfg->list_files && !cfg->stats && !cfg->json_output;
+    ctx.use_batch_out = !do_sort && !cfg->heading && !cfg->json_output &&
+                        (cfg->list_files || cfg->files_with_matches || cfg->files_without_match ||
+                         cfg->count_only || cfg->count_matches);
+
     ctx.need_prescan = !cfg->no_ignore && !(cfg->no_ignore_dot && cfg->no_ignore_vcs);
     ctx.skip_ignore_checks =
         cfg->no_ignore && cfg->glob_count == 0 && (cfg->no_ignore_files || cfg->ignore_file_count == 0);
@@ -2374,6 +3157,9 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
 #if defined(__linux__)
     atomic_init(&ctx.use_noatime, 1);
     atomic_init(&ctx.use_openat2, (cfg->one_file_system && !cfg->follow_symlinks) ? 1 : 0);
+#if CRG_USE_IO_URING
+    atomic_init(&ctx.uring_disabled, 0);
+#endif
 #endif
 
     choose_thread_counts(&ctx, &ctx.base_threads, &ctx.max_threads);
@@ -2468,8 +3254,7 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
         }
 
         if (!S_ISDIR(rst.st_mode)) {
-            crg_sort_mode_t smode = effective_sort_mode(cfg);
-            if (smode != CRG_SORT_NONE) {
+            if (do_sort) {
                 int64_t sort_sec = 0;
                 int64_t sort_nsec = 0;
                 if (smode != CRG_SORT_PATH) {
@@ -2479,8 +3264,10 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
                 (void)worker_collect_file(&ctx.workers[0], raw_root, strlen(raw_root), true,
                                           sort_sec, sort_nsec);
             } else {
+                bool has_sz = S_ISREG(rst.st_mode) && rst.st_size >= 0;
+                uint64_t sz = has_sz ? (uint64_t)rst.st_size : 0;
                 search_explicit_file(cfg, pat, out, &ctx.workers[0].sw, raw_root, strlen(raw_root),
-                                     rst.st_mode, stop_flag);
+                                     rst.st_mode, sz, has_sz, stop_flag);
             }
             continue;
         }
@@ -2543,8 +3330,6 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
     }
 
     // Run parallel or serial traversal
-    crg_sort_mode_t smode = effective_sort_mode(cfg);
-    bool do_sort = (smode != CRG_SORT_NONE);
     uint32_t joined_workers = 1;
     if (seeded > 0) {
         if (!parallel) {
@@ -2556,10 +3341,7 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
                 crg_dir_job_t *job = w0->serial_stack[--w0->serial_len];
                 process_job(&ctx, w0, job);
             }
-            if (cfg->list_files && !do_sort && w0->sw.out_buf.len > 0) {
-                crg_output_flush_file(out, w0->sw.out_buf.data, w0->sw.out_buf.len, false);
-                crg_buf_reset(&w0->sw.out_buf);
-            }
+            crg_search_worker_flush(&w0->sw, out);
         } else {
             if (seeded > 1 &&
                 atomic_load_explicit(&ctx.spawned_threads, memory_order_acquire) <
@@ -2580,6 +3362,9 @@ int crg_walk_and_search(const crg_config_t *cfg, const crg_pattern_t *pat, crg_o
                 }
             }
         }
+    } else {
+        // Flush any batched output from explicit files when no directories were seeded
+        crg_search_worker_flush(&ctx.workers[0].sw, out);
     }
 
     // --sort / --sortr: merge all collected paths, sort, and search/list sequentially
