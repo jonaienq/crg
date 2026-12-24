@@ -1,3 +1,8 @@
+> [!IMPORTANT]
+> **Merged into [jonaienq/agentic](https://github.com/jonaienq/agentic)!** `crg` now lives at [`tools/crg`](https://github.com/jonaienq/agentic/tree/main/tools/crg) inside the unified 15-tool C23 CLI monorepo.
+>
+> Install via Homebrew (`brew install jonaienq/tap/agentic`) or one-liner (`curl -fsSL https://raw.githubusercontent.com/jonaienq/agentic/main/install.sh | sh`).
+
 # crg
 
 A parallel, `ripgrep`- and `bgrep`-compatible recursive content searcher written in modern **C23**.
