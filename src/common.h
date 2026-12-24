@@ -43,7 +43,7 @@
 #endif
 
 #ifndef CRG_VERSION
-#define CRG_VERSION "0.1.0"
+#define CRG_VERSION "0.1.1"
 #endif
 
 constexpr uint32_t CRG_MAX_DEPTH_HARD = 4096;

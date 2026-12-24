@@ -2,7 +2,19 @@
 
 A parallel, `ripgrep`- and `bgrep`-compatible recursive content searcher written in modern **C23**.
 
-Built on the same zero-dependency, OS-native systems architecture as [`cfd`](https://github.com/jonaienq/cfd) — linking only the system C library (~327 KiB stripped on macOS, ~960 KiB static-pie `musl` on Linux), with low peak RSS and multi-arch SIMD search throughput.
+Built on the same zero-dependency, OS-native systems architecture as [`cfd`](https://github.com/jonaienq/cfd) — linking only the system C library (~344 KiB stripped on macOS, ~960 KiB static-pie `musl` on Linux), with low peak RSS and multi-arch SIMD search throughput.
+
+## Install
+
+**Homebrew (macOS & Linux):**
+```sh
+brew install jonaienq/tap/crg
+```
+
+**Quick install (macOS arm64 & Linux x86_64 / arm64 static musl):**
+```sh
+curl -fsSL https://raw.githubusercontent.com/jonaienq/crg/main/install.sh | sh
+```
 
 ## Highlights
 
